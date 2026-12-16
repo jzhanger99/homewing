@@ -25,7 +25,7 @@ curl -fsSL https://raw.githubusercontent.com/jzhanger99/homewing/main/install.sh
 
 A window opens that explains what Homewing does and downloads (about 5 GB). Press **Allow and set up**, and wait until it says that Homewing is ready.
 
-Then press **Control + Space** in any app, and talk or type. Escape stops it. Homewing also has a normal window, behind its Dock icon, and a small bird in the menu bar. If another app or macOS already uses Control + Space, the shortcut is Control + Shift + Space; the window says which, and lets you pick another.
+Then press **Control + Space** in any app, and talk or type. Escape stops it. While Homewing is open, a chat bar stays at the top of your screen. Type in it or press its microphone; it folds open to show the conversation, and Escape folds it up. You can drag it elsewhere or turn it off. The Dock icon opens a window with settings. If another app or macOS already uses Control + Space, the shortcut is Control + Shift + Space; the window says which, and lets you pick another.
 
 The app brings its own browser (Chrome for Testing), so it never opens or reads your normal one. macOS asks once whether it may use the microphone. It needs no other macOS permission.
 

@@ -116,7 +116,16 @@ final class Model: ObservableObject {
     enum Phase { case resting, listening, working, asking, answered }
     @Published var phase = Phase.resting
     @Published var typed = ""
-    @Published var heard = ""
+    struct Line: Identifiable {
+        let id = UUID()
+        let mine: Bool
+        let text: String
+        let good: Bool
+    }
+    @Published var chat: [Line] = []
+    @Published var open = false { didSet { if open != oldValue { changed() } } }  // the bar shows the conversation
+    @Published var keep = UserDefaults.standard.object(forKey: "bar") as? Bool ?? true { didSet { UserDefaults.standard.set(keep, forKey: "bar"); changed() } }
+    private var asked = Date.distantPast
     @Published var steps: [String] = []
     @Published var answer = ""
     @Published var good = true
@@ -134,6 +143,8 @@ final class Model: ObservableObject {
     var changed: () -> Void = {}
 
     var isReady: Bool { engine.installed && missing == [] && settings["browser"] == true }
+    @Published var updating = false
+    var isStarting: Bool { updating || engine.installed && missing == nil }
     var busy: Bool { phase == .listening || phase == .working || phase == .asking }
 
     init() { engine.hear = { [weak self] in self?.hear($0) } }
@@ -149,24 +160,28 @@ final class Model: ObservableObject {
         case "listening": phase = .listening
         case "level": level = m["v"] as? Double ?? 0
         case "heard":
-            heard = text
-            if text.isEmpty { phase = .resting; trouble = "I did not hear anything. Press \(shortcut) to try again, or type." } else { phase = .working }
+            if text.isEmpty { phase = .resting; trouble = "I did not hear anything. Press \(shortcut) to try again, or type." } else { phase = .working; say(text, mine: true) }
         case "step":
             phase = .working
             steps = Array((steps + [text]).suffix(4))
         case "confirm":
             let what = m["what"] as? String ?? ""
             question = (what.prefix(1).uppercased() + what.dropFirst(), m["why"] as? String ?? "")
+            asked = Date()
             phase = .asking
+            open = true
         case "answer":
             answer = text
             good = m["ok"] as? Bool ?? true
             phase = .answered
+            say(text, good: good)
         case "error":
-            trouble = text
+            if isReady, chat.last?.mine == true { say(text, good: false) } else { trouble = text }
             progress = nil
             phase = .resting
-        case "idle": if busy { phase = .resting }
+        case "idle":
+            if phase != .listening, chat.last?.mine == true { say("Stopped.") }
+            if busy { phase = .resting }
         case "ended":
             progress = nil
             if busy { phase = .resting; trouble = "Homewing stopped unexpectedly. Please try again." }
@@ -175,11 +190,13 @@ final class Model: ObservableObject {
         changed()
     }
 
-    private func clear() { heard = ""; steps = []; answer = ""; trouble = ""; level = 0 }
+    private func clear() { steps = []; answer = ""; trouble = ""; level = 0 }
+    private func say(_ text: String, mine: Bool = false, good: Bool = true) { chat = Array((chat + [Line(mine: mine, text: text, good: good)]).suffix(40)) }
 
     func listen() {
-        guard !busy else { return }
+        guard isReady, !busy else { return }
         clear()
+        open = true
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized:
             micOff = false
@@ -194,11 +211,12 @@ final class Model: ObservableObject {
 
     func send() {
         let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, phase != .working, phase != .asking else { return }
+        guard isReady, !text.isEmpty, phase != .working, phase != .asking else { return }
         let wasListening = phase == .listening
         clear()
         typed = ""
-        heard = text
+        say(text, mine: true)
+        open = true
         phase = .working
         if wasListening { engine.say(["do": "stop"]) }
         // The engine does one thing at a time, so give it a moment to put the microphone down.
@@ -207,6 +225,8 @@ final class Model: ObservableObject {
     }
 
     func answer(_ yes: Bool) {
+        // A click that was already on its way when the question came up is not a yes.
+        guard !yes || Date().timeIntervalSince(asked) > 0.8 else { return }
         phase = .working
         engine.say(["do": "answer", "yes": yes])
         changed()
@@ -214,6 +234,18 @@ final class Model: ObservableObject {
 
     func stop() { engine.say(["do": "stop"]) }
     func set(_ key: String, _ on: Bool) { engine.say(["do": "set", "key": key, "value": on]) }
+
+    /// A newer app brings a newer engine. It changes no permission: that takes the button in the window.
+    func update() {
+        updating = true
+        DispatchQueue.global().async {
+            let problem: String? = { do { try self.engine.install(); return nil } catch { return error.localizedDescription } }()
+            DispatchQueue.main.async {
+                self.updating = false
+                if let problem { self.hear(["on": "error", "text": problem]) } else { self.engine.start(); self.changed() }
+            }
+        }
+    }
 
     func prepare() {
         trouble = ""
@@ -262,46 +294,94 @@ struct Shortcut: Identifiable, Hashable {
     }
 }
 
-// MARK: - The panel
+// MARK: - The chat bar at the top of the screen
 
-struct PanelView: View {
+struct BarView: View {
     @ObservedObject var model: Model
-    var floating = true
     @FocusState private var typing: Bool
+    private var halted: Bool { model.phase == .working || model.phase == .asking }
+    private var prompt: String {
+        switch model.phase {
+        case .listening: return "Listening… or type here"
+        case .working: return model.open ? "Working on it…" : model.steps.last.map { $0 + "…" } ?? "Working on it…"
+        case .asking: return "Waiting for you"
+        default: return model.updating ? "Updating…" : model.isStarting ? "Starting…" : "Ask Homewing…"
+        }
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 12) {
+        VStack(spacing: 0) {
+            bar
+            if model.open && (!model.chat.isEmpty || !model.trouble.isEmpty || model.micOff || model.phase == .asking) {
+                Divider()
+                conversation
+            }
+        }
+        .frame(width: model.open ? 540 : 420)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24))
+        .overlay(RoundedRectangle(cornerRadius: 24).strokeBorder(.separator))
+        .frame(width: 540)  // the panel keeps one width, so that the bar stays in the middle
+        .onAppear { typing = true }
+        .onChange(of: model.phase) { typing = true }
+        .onChange(of: model.typed) { if model.phase == .listening && !model.typed.isEmpty { model.stop() } }
+    }
+
+    private var bar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "bird.fill").foregroundStyle(Color.accentColor).accessibilityHidden(true)
+            TextField(prompt, text: $model.typed)
+                .textFieldStyle(.plain)
+                .font(.system(size: 16))
+                .focused($typing)
+                .onSubmit(model.send)
+                .disabled(halted || model.isStarting)
+            if halted {
+                ProgressView().controlSize(.small)
+                Button("Stop", action: model.stop)
+            } else {
                 Button { model.phase == .listening ? model.stop() : model.listen() } label: {
                     Image(systemName: model.phase == .listening ? "waveform" : "mic.fill")
-                        .font(.system(size: 17, weight: .semibold))
-                        .frame(width: 38, height: 38)
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(width: 30, height: 30)
                         .foregroundStyle(model.phase == .listening ? .white : .primary)
                         .background(Circle().fill(model.phase == .listening ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.quaternary)))
                         .scaleEffect(model.phase == .listening ? 1 + 0.18 * model.level : 1)
                         .animation(.easeOut(duration: 0.1), value: model.level)
                 }
                 .buttonStyle(.plain)
-                .disabled(model.phase == .working || model.phase == .asking)
+                .disabled(model.isStarting)
+                .help("Talk (\(model.shortcut))")
                 .accessibilityLabel(model.phase == .listening ? "Stop listening" : "Talk")
-                TextField(model.phase == .listening ? "Listening… or type here" : model.phase == .working ? "Working on it…" : model.phase == .asking ? "Waiting for you" : "What should I do?", text: $model.typed)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 20))
-                    .focused($typing)
-                    .onSubmit(model.send)
-                    .disabled(model.phase == .working || model.phase == .asking)
-                if model.phase == .working || model.phase == .asking {
-                    ProgressView().controlSize(.small)
-                    Button("Stop", action: model.stop).keyboardShortcut(.cancelAction)
+            }
+            if !model.chat.isEmpty {
+                Button { model.open.toggle() } label: {
+                    Image(systemName: model.open ? "chevron.up" : "chevron.down").frame(width: 22, height: 30).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .accessibilityLabel(model.open ? "Fold up the chat" : "Show the chat")
+            }
+        }
+        .padding(.leading, 16).padding(.trailing, 10)
+        .frame(height: 48)
+    }
+
+    private var conversation: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if !model.chat.isEmpty {
+                ScrollViewReader { scroll in
+                    ScrollView {
+                        VStack(spacing: 8) { ForEach(model.chat) { bubble($0).id($0.id) } }
+                    }
+                    .frame(maxHeight: 300)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .defaultScrollAnchor(.bottom)
+                    .onChange(of: model.chat.count) { if let last = model.chat.last { scroll.scrollTo(last.id, anchor: .bottom) } }
                 }
             }
-            if !model.heard.isEmpty { Text("“\(model.heard)”").font(.title3).textSelection(.enabled) }
-            if model.phase == .working {
-                ForEach(Array(model.steps.enumerated()), id: \.offset) { i, step in
-                    Label(step, systemImage: i == model.steps.count - 1 ? "arrow.right" : "checkmark")
-                        .foregroundStyle(i == model.steps.count - 1 ? .primary : .secondary)
-                        .lineLimit(1)
-                }
+            if model.phase == .working, let step = model.steps.last {
+                Label(step, systemImage: "arrow.right").foregroundStyle(.secondary).lineLimit(1)
             }
             if model.phase == .asking {
                 VStack(alignment: .leading, spacing: 10) {
@@ -315,9 +395,6 @@ struct PanelView: View {
                     }
                 }
             }
-            if model.phase == .answered {
-                ScrollView { Text(model.answer).font(.title3).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }.frame(maxHeight: 220).fixedSize(horizontal: false, vertical: true)
-            }
             if model.micOff {
                 HStack {
                     Text("The microphone is off for Homewing. You can still type.").foregroundStyle(.secondary)
@@ -326,14 +403,22 @@ struct PanelView: View {
             }
             if !model.trouble.isEmpty { Text(model.trouble).foregroundStyle(.secondary).textSelection(.enabled) }
         }
-        .padding(18)
-        .frame(width: floating ? 620 : 520, alignment: .leading)
-        .fixedSize(horizontal: false, vertical: true)
-        .background(floating ? AnyShapeStyle(.regularMaterial) : AnyShapeStyle(.quaternary.opacity(0.5)), in: RoundedRectangle(cornerRadius: 20))
-        .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(.separator))
-        .onAppear { typing = true }
-        .onChange(of: model.phase) { typing = true }
-        .onChange(of: model.typed) { if model.phase == .listening && !model.typed.isEmpty { model.stop() } }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func bubble(_ line: Model.Line) -> some View {
+        HStack(spacing: 0) {
+            if line.mine { Spacer(minLength: 60) }
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                if !line.good { Image(systemName: "exclamationmark.triangle").accessibilityLabel("Problem") }
+                Text(line.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 13).padding(.vertical, 8)
+            .foregroundStyle(line.mine ? .white : .primary)
+            .background(line.mine ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.quaternary), in: RoundedRectangle(cornerRadius: 17))
+            if !line.mine { Spacer(minLength: 60) }
+        }
     }
 }
 
@@ -341,6 +426,11 @@ final class Panel: NSPanel {
     override var canBecomeKey: Bool { true }
     var escape: () -> Void = {}
     override func cancelOperation(_: Any?) { escape() }
+}
+
+/// Its buttons work with the first click, also while another app is in front.
+final class BarHost: NSHostingView<BarView> {
+    override func acceptsFirstMouse(for _: NSEvent?) -> Bool { true }
 }
 
 // MARK: - The window
@@ -356,7 +446,7 @@ struct MainView: View {
                 Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 56, height: 56)
                 VStack(alignment: .leading) {
                     Text(model.isReady ? "Homewing" : "Welcome to Homewing").font(.title.bold())
-                    Text(model.isReady ? "Type below, or press the microphone and talk." : "Ask for something, and it uses a web browser for you.").foregroundStyle(.secondary)
+                    Text(model.isReady ? "Ask in the bar at the top of your screen, or press \(model.shortcut) and talk." : "Ask for something, and it uses a web browser for you.").foregroundStyle(.secondary)
                 }
             }
             if model.isReady { home } else if let p = model.progress { working(p) } else { start }
@@ -368,13 +458,10 @@ struct MainView: View {
     }
 
     @ViewBuilder private var home: some View {
-        PanelView(model: model, floating: false)
-        if model.phase == .resting && model.heard.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Try one of these").font(.headline)
-                ForEach(examples, id: \.self) { text in
-                    Button { model.typed = text; model.send() } label: { Label(text, systemImage: "arrow.up.right") }.buttonStyle(.link)
-                }
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Try one of these").font(.headline)
+            ForEach(examples, id: \.self) { text in
+                Button { model.typed = text; model.send() } label: { Label(text, systemImage: "arrow.up.right") }.buttonStyle(.link).disabled(model.busy)
             }
         }
         Divider()
@@ -390,6 +477,7 @@ struct MainView: View {
         if !model.clash.isEmpty { Label(model.clash, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
         if settings {
             VStack(alignment: .leading, spacing: 8) {
+                Toggle("Keep the chat bar at the top of the screen", isOn: $model.keep)
                 ForEach(switches, id: \.0) { key, title in
                     Toggle(title, isOn: Binding(get: { model.settings[key] ?? false }, set: { model.set(key, $0) }))
                 }
@@ -433,6 +521,9 @@ let switches = [("browser", "May use its browser window"), ("speak", "Say answer
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let model = Model()
     private var panel: Panel!
+    private var host: BarHost!
+    private var checked = false
+    private var placed = false
     private var window: NSWindow?
     private var item: NSStatusItem!
     private var hotKey: EventHotKeyRef?
@@ -448,24 +539,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.menu = NSMenu()
         item.menu?.delegate = self
 
-        panel = Panel(contentRect: .init(x: 0, y: 0, width: 620, height: 74), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        let host = NSHostingController(rootView: PanelView(model: model))
-        host.sizingOptions = .preferredContentSize
-        panel.contentViewController = host
+        panel = Panel(contentRect: .init(x: 0, y: 0, width: 420, height: 48), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        host = BarHost(rootView: BarView(model: model))
+        panel.contentView = host
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isMovableByWindowBackground = true
         panel.hidesOnDeactivate = false
         panel.escape = { [weak self] in self?.escape() }
-        model.changed = { [weak self] in DispatchQueue.main.async { self?.place() } }
+        model.changed = { [weak self] in DispatchQueue.main.async { self?.update() } }
 
-        if model.engine.installed { model.engine.start() }
-        // At login it stays out of the way. Opened by a person, it shows itself.
-        let event = NSAppleEventManager.shared().currentAppleEvent
-        if event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue != keyAELaunchedAsLogInItem { showWindow() }
+        if model.engine.installed { model.engine.start() } else if model.engine.installedBefore { model.update() }
+        update()
     }
 
     func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows _: Bool) -> Bool {
@@ -500,37 +587,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func pressed() {
         guard model.isReady else { return showWindow() }
-        let here = window?.isKeyWindow == true  // the window does the same things, so no panel on top of it
-        if !here && !panel.isVisible { return show() }
-        switch model.phase {
-        case .listening: model.stop()
-        case .working, .asking: if !here { panel.makeKeyAndOrderFront(nil) }
-        default: model.listen()
-        }
+        if model.phase == .listening { return model.stop() }
+        show()
     }
 
+    /// Opens the bar for typing, and listens unless it is in the middle of something.
     private func show() {
-        place()
+        model.open = true
+        update()
         panel.makeKeyAndOrderFront(nil)
         model.listen()
     }
 
     private func escape() {
         if model.busy { model.stop() }
-        if model.phase != .working && model.phase != .asking { panel.orderOut(nil) }
+        if model.phase == .working || model.phase == .asking { return }
+        model.open = false
+        panel.orderOut(nil)  // gives the keyboard back to the app in front
+        update()
     }
 
-    /// Keeps the top edge where it is while the panel grows.
-    private func place() {
-        guard let screen = panel.isVisible ? panel.screen : NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? .main else { return }
-        panel.contentView?.layoutSubtreeIfNeeded()
-        let size = panel.contentViewController?.preferredContentSize ?? panel.frame.size
-        let area = screen.visibleFrame
-        let top = panel.isVisible ? panel.frame.maxY : area.maxY - area.height * 0.16
-        let left = panel.isVisible ? panel.frame.minX : area.midX - 310
-        panel.setFrame(.init(x: left, y: top - size.height, width: 620, height: size.height), display: true)
+    /// Shows or hides the bar, and lets it grow downwards from where it is.
+    private func update() {
+        if !checked, !model.isStarting {  // after a start: is there anything left to set up?
+            checked = true
+            if !model.isReady { showWindow() }
+        }
+        guard model.isStarting || model.isReady, model.keep || model.open || model.busy else { return panel.orderOut(nil) }
+        // Folded up, it stays off full-screen films and slides.
+        panel.collectionBehavior = model.open ? [.canJoinAllSpaces, .fullScreenAuxiliary] : [.canJoinAllSpaces]
+        host.layoutSubtreeIfNeeded()
+        let size = host.fittingSize, old = panel.frame
+        if !panel.isVisible && !placed {
+            guard let area = NSScreen.main?.visibleFrame else { return }
+            placed = true
+            panel.setFrame(.init(x: area.midX - size.width / 2, y: area.maxY - 6 - size.height, width: size.width, height: size.height), display: true)
+        } else if size != old.size {
+            panel.setFrame(.init(x: old.midX - size.width / 2, y: old.maxY - size.height, width: size.width, height: size.height), display: true)
+        }
         panel.invalidateShadow()
-        if model.phase == .asking && !panel.isVisible && window?.isVisible != true { panel.makeKeyAndOrderFront(nil) }
+        if !panel.isVisible { panel.orderFrontRegardless() }
+    }
+
+    func applicationDidChangeScreenParameters(_: Notification) {
+        placed = false
+        panel.orderOut(nil)
+        update()
     }
 
     @objc private func showWindow() {
@@ -544,7 +646,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             w.center()
             window = w
         }
-        panel.orderOut(nil)
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
         window?.orderFrontRegardless()  // macOS may refuse to activate an app, and the window would stay behind others
@@ -579,6 +680,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             for (key, title) in switches {
                 add(title, #selector(menuSwitch(_:)), on: model.settings[key] ?? false, key: key)
             }
+            add("Keep the chat bar at the top of the screen", #selector(menuKeep), on: model.keep)
             menu.addItem(.separator())
         }
         add(model.isReady ? "Open Homewing" : "Set Up Homewing…", #selector(showWindow))
@@ -587,6 +689,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func menuAsk() { show() }
+    @objc private func menuKeep() { model.keep.toggle() }
     @objc private func menuSwitch(_ sender: NSMenuItem) { if let key = sender.representedObject as? String { model.set(key, sender.state == .off) } }
     @objc private func menuSite() { NSWorkspace.shared.open(URL(string: "https://github.com/jzhanger99/homewing")!) }
     @objc private func menuQuit() { NSApp.terminate(nil) }
