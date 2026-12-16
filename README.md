@@ -81,6 +81,19 @@ You get `train.jsonl` and `valid.jsonl` in the common chat format that tools suc
 
 The files contain text from pages you visited, so check them before sharing.
 
+### Does training work?
+
+A first test on 16 December 2026 says that a model can learn from these examples. `Qwen3.5-0.8B-4bit` was trained with mlx-lm 0.32.2 on 356 saved steps, and then given 40 steps from requests it had never seen:
+
+| | Before | After 400 rounds |
+|---|---|---|
+| Wrote a command that Homewing can run | 7 of 40 | **40 of 40** |
+| Chose the same kind of step, on the same control, as the saved example | 6 of 40 | **15 of 40** |
+
+It learned how to give commands, but still often picks the wrong step, and an answer counted as the same step even if its words were wrong. So this small model is not good enough to use, and it has not been tried on live websites. The model that Homewing comes with has not been trained further.
+
+**Memory is the hard part.** mlx-lm trains most layers of Qwen3.5 in a way that needs far more memory than a 16 GB Mac has: two ordinary runs failed. The test above trained only the last layer, with a small change to the trainer. For real training, use a computer with much more memory, or a model with ordinary attention layers.
+
 ## What works and what doesn't
 
 Measured on 16 December 2026 with `qwen3.5:4b` on a MacBook with an M1 Pro chip and 16 GB of memory, on live public websites:
@@ -95,7 +108,7 @@ The first row is the one to expect. The two misses there were a site that asked 
 - **Small models make mistakes.** It sometimes picks the wrong item from a list, misjudges a comparison, or answers from memory instead of the page. Check answers that matter.
 - **Robot checks:** Homewing never answers them. It stops and asks you to do it in its window.
 - **Voice:** tested with computer-generated voices fed in as sound, from speech to finished answer, but not yet with a real microphone. It starts about 1.3 seconds after you stop talking, and can mishear names in a noisy room.
-- **Training:** the exported examples are tested for completeness, but nobody has trained a model on them yet.
+- **Training:** tried once, as an experiment on a much smaller model. See [Does training work?](#does-training-work)
 - **Only the browser.** It does not control other apps, and its window does not share your normal Chrome's sign-ins.
 - It reads text and controls, so drawings and video are hard for it. `homewing set see_screen on` adds screenshots, which is slower and little tested.
 - **Linux:** the automatic tests pass there, but nobody has used it there yet. Windows is untested.
