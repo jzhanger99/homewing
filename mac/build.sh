@@ -36,7 +36,6 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>CFBundleShortVersionString</key><string>$VERSION</string>
 <key>CFBundleVersion</key><string>$VERSION</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
-<key>LSUIElement</key><true/>
 <key>NSMicrophoneUsageDescription</key><string>Homewing listens after you press its shortcut, and writes down what you say on this Mac.</string>
 </dict></plist>
 PLIST

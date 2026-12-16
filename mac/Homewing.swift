@@ -123,7 +123,9 @@ final class Model: ObservableObject {
     @Published var missing: [String]? = nil
     @Published var settings: [String: Bool] = [:]
     @Published var micOff = false
-    var shortcut = "Control + Space"
+    @Published var shortcut = "Control + Space"
+    @Published var clash = ""
+    var choose: (Shortcut) -> Void = { _ in }
     let engine = Engine()
     var changed: () -> Void = {}
 
@@ -232,10 +234,35 @@ func openMicrophoneSettings() {
     NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!)
 }
 
+// MARK: - The shortcut
+
+struct Shortcut: Identifiable, Hashable {
+    let id: String, flags: Int
+    static let all = [Shortcut(id: "Control + Space", flags: controlKey), Shortcut(id: "Control + Shift + Space", flags: controlKey | shiftKey),
+                      Shortcut(id: "Option + Space", flags: optionKey), Shortcut(id: "Control + Option + Space", flags: controlKey | optionKey)]
+    /// Apps known to use one of these. macOS does not say when two apps want the same shortcut: only one of them hears it.
+    static let others = ["Control + Space": ["Skydive", "Freefall"], "Option + Space": ["ChatGPT", "Claude"]]
+
+    var rival: String? {
+        let names = Shortcut.others[id] ?? []
+        return NSWorkspace.shared.runningApplications.first { $0.activationPolicy != .prohibited && names.contains($0.localizedName ?? "") }?.localizedName
+    }
+
+    /// macOS itself can use Control + Space, to switch between keyboards.
+    var switchesKeyboards: Bool {
+        guard id == "Control + Space" else { return false }
+        let filter = [kTISPropertyInputSourceCategory: kTISCategoryKeyboardInputSource!, kTISPropertyInputSourceIsSelectCapable: true] as CFDictionary
+        let keyboards = (TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource])?.count ?? 1
+        let system = CFPreferencesCopyAppValue("AppleSymbolicHotKeys" as CFString, "com.apple.symbolichotkeys" as CFString) as? [String: Any]
+        return keyboards > 1 && ((system?["60"] as? [String: Any])?["enabled"] as? Bool ?? true)
+    }
+}
+
 // MARK: - The panel
 
 struct PanelView: View {
     @ObservedObject var model: Model
+    var floating = true
     @FocusState private var typing: Bool
 
     var body: some View {
@@ -296,9 +323,9 @@ struct PanelView: View {
             if !model.trouble.isEmpty { Text(model.trouble).foregroundStyle(.secondary).textSelection(.enabled) }
         }
         .padding(18)
-        .frame(width: 620, alignment: .leading)
+        .frame(width: floating ? 620 : 520, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
+        .background(floating ? AnyShapeStyle(.regularMaterial) : AnyShapeStyle(.quaternary.opacity(0.5)), in: RoundedRectangle(cornerRadius: 20))
         .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(.separator))
         .onAppear { typing = true }
         .onChange(of: model.phase) { typing = true }
@@ -312,27 +339,61 @@ final class Panel: NSPanel {
     override func cancelOperation(_: Any?) { escape() }
 }
 
-// MARK: - First run
+// MARK: - The window
 
-struct WelcomeView: View {
+struct MainView: View {
     @ObservedObject var model: Model
-    var close: () -> Void
+    @State private var settings = false
+    private let examples = ["How high is Mount Everest, according to Wikipedia?", "Open YouTube and search for jazz", "Find museums in Denver on Google Maps"]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             HStack(spacing: 14) {
                 Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 56, height: 56)
                 VStack(alignment: .leading) {
-                    Text(model.isReady ? "Homewing is ready" : "Welcome to Homewing").font(.title.bold())
-                    Text("Ask for something, and it uses a web browser for you.").foregroundStyle(.secondary)
+                    Text(model.isReady ? "Homewing" : "Welcome to Homewing").font(.title.bold())
+                    Text(model.isReady ? "Type below, or press the microphone and talk." : "Ask for something, and it uses a web browser for you.").foregroundStyle(.secondary)
                 }
             }
-            if model.isReady { finished } else if let p = model.progress { working(p) } else { start }
+            if model.isReady { home } else if let p = model.progress { working(p) } else { start }
             if !model.trouble.isEmpty && !model.isReady { Text(model.trouble).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
         }
         .padding(28)
-        .frame(width: 480)
+        .frame(width: 576)
         .fixedSize()
+    }
+
+    @ViewBuilder private var home: some View {
+        PanelView(model: model, floating: false)
+        if model.phase == .resting && model.heard.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Try one of these").font(.headline)
+                ForEach(examples, id: \.self) { text in
+                    Button { model.typed = text; model.send() } label: { Label(text, systemImage: "arrow.up.right") }.buttonStyle(.link)
+                }
+            }
+        }
+        Divider()
+        HStack {
+            Image(systemName: "keyboard").foregroundStyle(.secondary)
+            Text("From any app:")
+            Picker("Shortcut", selection: Binding(get: { model.shortcut }, set: { name in Shortcut.all.first { $0.id == name }.map(model.choose) })) {
+                ForEach(Shortcut.all) { Text($0.id).tag($0.id) }
+            }.labelsHidden().fixedSize()
+            Spacer()
+            Button(settings ? "Hide settings" : "Settings") { settings.toggle() }
+        }
+        if !model.clash.isEmpty { Label(model.clash, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+        if settings {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(switches, id: \.0) { key, title in
+                    Toggle(title, isOn: Binding(get: { model.settings[key] ?? false }, set: { model.set(key, $0) }))
+                }
+                Toggle("Open Homewing when I log in", isOn: Binding(
+                    get: { SMAppService.mainApp.status == .enabled },
+                    set: { on in try? on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister(); model.objectWillChange.send() }))
+            }
+        }
     }
 
     private func line(_ icon: String, _ title: String, _ text: String) -> some View {
@@ -357,32 +418,26 @@ struct WelcomeView: View {
         if let part = p.part { ProgressView(value: part) { Text(p.what) } currentValueLabel: { Text("\(Int(part * 100))%") } } else { ProgressView(value: nil as Double?) { Text(p.what) } }
         Text("You can keep using your Mac. If you close this window, setup goes on.").foregroundStyle(.secondary)
     }
-
-    @ViewBuilder private var finished: some View {
-        line("command", "Press \(model.shortcut)", "From any app. Then talk, or type.")
-        line("text.bubble", "Try this", "“How high is Mount Everest, according to Wikipedia?”")
-        line("stop.circle", "Stop it any time", "Press Escape, or the Stop button.")
-        Toggle("Open Homewing when I log in", isOn: Binding(
-            get: { SMAppService.mainApp.status == .enabled },
-            set: { on in try? on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister(); model.objectWillChange.send() }))
-        Button { close() } label: { Text("Done").frame(maxWidth: .infinity) }
-            .buttonStyle(.borderedProminent).controlSize(.large).keyboardShortcut(.defaultAction)
-    }
 }
+
+let switches = [("browser", "May use its browser window"), ("speak", "Say answers aloud"), ("remember_tasks", "Remember finished tasks, to repeat them faster"),
+                ("save_training_data", "Save examples on this Mac, to train a model")]
 
 // MARK: - The app
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let model = Model()
     private var panel: Panel!
-    private var welcome: NSWindow?
+    private var window: NSWindow?
     private var item: NSStatusItem!
     private var hotKey: EventHotKeyRef?
 
     func applicationDidFinishLaunching(_: Notification) {
         let same = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
         if same.contains(where: { $0 != .current }) { return NSApp.terminate(nil) }
-        setHotKey()
+        mainMenu()
+        model.choose = { [weak self] in self?.use($0, chosen: true) }
+        listenForKeys()
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = NSImage(systemSymbolName: "bird.fill", accessibilityDescription: "Homewing")
         item.menu = NSMenu()
@@ -402,42 +457,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.escape = { [weak self] in self?.escape() }
         model.changed = { [weak self] in DispatchQueue.main.async { self?.place() } }
 
-        if model.engine.installed { model.engine.start() } else { showWelcome() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { if !self.model.isReady { self.showWelcome() } }
+        if model.engine.installed { model.engine.start() }
+        // At login it stays out of the way. Opened by a person, it shows itself.
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        if event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue != keyAELaunchedAsLogInItem { showWindow() }
     }
 
     func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows _: Bool) -> Bool {
-        model.isReady ? show() : showWelcome()
+        showWindow()
         return false
     }
 
     func applicationWillTerminate(_: Notification) { model.engine.stop() }
 
-    // Control + Space, or Control + Shift + Space where macOS uses the first one to switch keyboards.
-    private func setHotKey() {
+    private func listenForKeys() {
         var kind = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         InstallEventHandler(GetApplicationEventTarget(), { _, _, me in
             Unmanaged<AppDelegate>.fromOpaque(me!).takeUnretainedValue().pressed()
             return noErr
         }, 1, &kind, Unmanaged.passUnretained(self).toOpaque(), nil)
-        let filter = [kTISPropertyInputSourceCategory: kTISCategoryKeyboardInputSource!, kTISPropertyInputSourceIsSelectCapable: true] as CFDictionary
-        let keyboards = (TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource])?.count ?? 1
-        let system = CFPreferencesCopyAppValue("AppleSymbolicHotKeys" as CFString, "com.apple.symbolichotkeys" as CFString) as? [String: Any]
-        let taken = keyboards > 1 && ((system?["60"] as? [String: Any])?["enabled"] as? Bool ?? true)
-        for (flags, name) in [(controlKey, "Control + Space"), (controlKey | shiftKey, "Control + Shift + Space")] {
-            if flags == controlKey && taken { continue }
-            model.shortcut = name
-            if RegisterEventHotKey(UInt32(kVK_Space), UInt32(flags), EventHotKeyID(signature: 0x484F_4D45, id: 1), GetApplicationEventTarget(), 0, &hotKey) == noErr { return }
-        }
-        model.shortcut = "the bird in the menu bar"
+        if let name = UserDefaults.standard.string(forKey: "shortcut"), let saved = Shortcut.all.first(where: { $0.id == name }) { return use(saved, chosen: false) }
+        let first = Shortcut.all[0]
+        guard first.rival != nil || first.switchesKeyboards else { return use(first, chosen: false) }
+        use(Shortcut.all[1], chosen: false)
+        if let rival = first.rival { model.clash = "\(rival) is open and uses Control + Space, so Homewing uses \(model.shortcut). To change that, quit \(rival) and pick Control + Space here." }
+    }
+
+    private func use(_ new: Shortcut, chosen: Bool) {
+        if let old = hotKey { UnregisterEventHotKey(old) }
+        hotKey = nil
+        let ok = RegisterEventHotKey(UInt32(kVK_Space), UInt32(new.flags), EventHotKeyID(signature: 0x484F_4D45, id: 1), GetApplicationEventTarget(), 0, &hotKey) == noErr
+        model.shortcut = new.id
+        model.clash = !ok ? "macOS did not give Homewing this shortcut. Please pick another." : new.switchesKeyboards ? "macOS uses this one to switch keyboards. Please pick another."
+            : new.rival.map { "\($0) is open and uses this shortcut too. Quit \($0), or pick another." } ?? ""
+        if chosen { UserDefaults.standard.set(new.id, forKey: "shortcut") }
     }
 
     private func pressed() {
-        guard model.isReady else { return showWelcome() }
-        if !panel.isVisible { return show() }
+        guard model.isReady else { return showWindow() }
+        let here = window?.isKeyWindow == true  // the window does the same things, so no panel on top of it
+        if !here && !panel.isVisible { return show() }
         switch model.phase {
         case .listening: model.stop()
-        case .working, .asking: panel.makeKeyAndOrderFront(nil)
+        case .working, .asking: if !here { panel.makeKeyAndOrderFront(nil) }
         default: model.listen()
         }
     }
@@ -463,22 +525,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let left = panel.isVisible ? panel.frame.minX : area.midX - 310
         panel.setFrame(.init(x: left, y: top - size.height, width: 620, height: size.height), display: true)
         panel.invalidateShadow()
-        if model.phase == .asking && !panel.isVisible { panel.makeKeyAndOrderFront(nil) }
+        if model.phase == .asking && !panel.isVisible && window?.isVisible != true { panel.makeKeyAndOrderFront(nil) }
     }
 
-    @objc private func showWelcome() {
-        if welcome == nil {
-            let w = NSWindow(contentViewController: NSHostingController(rootView: WelcomeView(model: model) { [weak self] in self?.welcome?.close() }))
-            w.styleMask = [.titled, .closable]
+    @objc private func showWindow() {
+        if window == nil {
+            let w = NSWindow(contentViewController: NSHostingController(rootView: MainView(model: model)))
+            w.styleMask = [.titled, .closable, .miniaturizable]
             w.title = "Homewing"
             w.isReleasedWhenClosed = false
             w.layoutIfNeeded()  // it has no size to be centred by until then
             w.setContentSize(w.contentViewController!.view.fittingSize)
             w.center()
-            welcome = w
+            window = w
         }
+        panel.orderOut(nil)
         NSApp.activate(ignoringOtherApps: true)
-        welcome?.makeKeyAndOrderFront(nil)
+        window?.makeKeyAndOrderFront(nil)
+        window?.orderFrontRegardless()  // macOS may refuse to activate an app, and the window would stay behind others
+    }
+
+    /// Without these menus, copy, paste and quit have no keys.
+    private func mainMenu() {
+        let bar = NSMenu(), app = NSMenu(), edit = NSMenu(title: "Edit"), view = NSMenu(title: "Window")
+        app.addItem(withTitle: "Hide Homewing", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        app.addItem(withTitle: "Quit Homewing", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        for (title, action, key) in [("Cut", #selector(NSText.cut(_:)), "x"), ("Copy", #selector(NSText.copy(_:)), "c"), ("Paste", #selector(NSText.paste(_:)), "v"), ("Select All", #selector(NSText.selectAll(_:)), "a")] {
+            edit.addItem(withTitle: title, action: action, keyEquivalent: key)
+        }
+        view.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        for menu in [app, edit, view] { bar.addItem(withTitle: menu.title, action: nil, keyEquivalent: "").submenu = menu }
+        NSApp.mainMenu = bar
     }
 
     // MARK: menu
@@ -494,13 +571,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if model.isReady {
             add("Ask Homewing   (\(model.shortcut))", #selector(menuAsk))
             menu.addItem(.separator())
-            for (key, title) in [("browser", "May use its browser window"), ("speak", "Say answers aloud"), ("remember_tasks", "Remember finished tasks, to repeat them faster"),
-                                 ("save_training_data", "Save examples on this Mac, to train a model")] {
+            for (key, title) in switches {
                 add(title, #selector(menuSwitch(_:)), on: model.settings[key] ?? false, key: key)
             }
             menu.addItem(.separator())
         }
-        add(model.isReady ? "How to Use Homewing" : "Set Up Homewing…", #selector(showWelcome))
+        add(model.isReady ? "Open Homewing" : "Set Up Homewing…", #selector(showWindow))
         add("Homewing \(appVersion) on GitHub", #selector(menuSite))
         add("Quit Homewing", #selector(menuQuit))
     }
@@ -515,7 +591,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 enum Main {
     static let delegate = AppDelegate()
     static func main() {
-        NSApplication.shared.setActivationPolicy(.accessory)
+        NSApplication.shared.setActivationPolicy(.regular)
         NSApplication.shared.delegate = delegate
         NSApplication.shared.run()
     }
