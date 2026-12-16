@@ -506,6 +506,7 @@ class Agent(Brain):
         self.news: list[str] = []
         self.seen = ""  # everything read in this task, to check answers against
         self.steps: list[dict] = []  # for task memory
+        self.tell = None  # hears each step in words as it starts
         self.declined = self.unconfirmed = False
         self._drop = ""  # why the rest of this turn no longer makes sense
         self._moved = self._ran = False
@@ -704,6 +705,8 @@ class Agent(Brain):
         # Judge the line against the page and the focused field as they are now, after the lines before it.
         plan = {"targets": [b.focus] if b.focus and (returns or cmd.verb == "type") else [], "held": frozenset()}
         assessment = asyncio.ensure_future(self.gate.assess(cmd, frame, f"Task: {self.task}", **plan))
+        if self.tell and cmd.verb in MUTATING:
+            self.tell(self._words(cmd))
         before, count = b.ring.changes, len(self.timings)
         await super()._dispatch(cmd, timing, frame, assessment, plan)
         ran = len(self.timings) > count and timing.extra.get("verdict") == "allow" and not timing.extra.get("error")
@@ -827,7 +830,7 @@ def describe(cmd, browser: Browser) -> str:
     return out
 
 
-async def run(request: str, browser: Browser, cfg: dict, model, *, confirm, show=lambda line: None, history=(), killswitch=None) -> Outcome:  # fmt: skip
+async def run(request: str, browser: Browser, cfg: dict, model, *, confirm, show=lambda line: None, tell=None, history=(), killswitch=None) -> Outcome:  # fmt: skip
     """Do one request. `confirm(question, why)` asks the user about a risky step and returns True or False."""
     if not cfg["browser"]:
         raise PermissionError("Browser control is off. To turn it on: homewing allow browser")
@@ -866,7 +869,7 @@ async def run(request: str, browser: Browser, cfg: dict, model, *, confirm, show
             early_done_threshold=None, replan_check=False, app_response_timeout_s=0.3, app_client=True,
         ),
     )  # fmt: skip
-    mind.brain = brain
+    mind.brain, brain.tell = brain, tell
     brain.pair = list(instant.pair(request) or ())
     result = await brain.run(request)
     status = "declined" if brain.declined else "needs_you" if browser.robot else result.status

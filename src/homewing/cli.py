@@ -80,8 +80,10 @@ async def listen(cfg: dict, chunks=None, stt=None, patience: float = 12.0) -> st
 class Session:
     def __init__(self, cfg: dict, quiet: bool = False):
         self.cfg, self.quiet = cfg, quiet
+        self.tell = None
         self.history: list[tuple[str, str]] = []
         self.last: agent.Outcome | None = None
+        self.stop = None  # stops the task that is running
 
     async def __aenter__(self):
         if not self.cfg["browser"]:
@@ -126,12 +128,13 @@ class Session:
         kill, loop, began = KillSwitch(), asyncio.get_running_loop(), time.monotonic()
         show = (lambda _: None) if self.quiet else lambda m: print(f"  {m.split('  ', 1)[-1]}")
         task = asyncio.create_task(agent.run(request, self.browser, self.cfg, self.model, confirm=self.confirm, show=show,
-                                             history=self.history, killswitch=kill))  # fmt: skip
+                                             history=self.history, killswitch=kill, tell=self.tell))  # fmt: skip
 
         def stop() -> None:  # first the engine's own stop, then also whatever it is waiting for
             kill.trigger("you stopped it")
             task.cancel()
 
+        self.stop = stop
         with contextlib.suppress(NotImplementedError):  # Windows
             loop.add_signal_handler(signal.SIGINT, stop)
         try:
@@ -144,6 +147,7 @@ class Session:
             text = "the browser window was closed" if not self.browser.open else str(exc).split("\n")[0][:200]
             return agent.Outcome("error", text or type(exc).__name__, time.monotonic() - began)
         finally:
+            self.stop = None
             with contextlib.suppress(NotImplementedError):
                 loop.add_signal_handler(signal.SIGINT, self.quit)
 
@@ -258,6 +262,7 @@ def main(argv: list[str] | None = None) -> int:
     do.add_argument("request", nargs="+")
     sub.add_parser("chat", help="keep a window open and take requests as you type them (the default)")
     sub.add_parser("talk", help="the same, by voice")
+    sub.add_parser("app")  # what the Mac app runs: see app.py
     sub.add_parser("setup", help="choose permissions and check that everything is installed")
     sub.add_parser("status", help="show the model, speech and permissions")
     for name, help_ in (("allow", "turn a permission on"), ("deny", "turn a permission off")):
@@ -278,6 +283,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.cmd == "setup":
             return setup()
+        if args.cmd == "app":
+            from . import app
+
+            return asyncio.run(app.main())
         cfg = settings.load()
         if args.cmd in (None, "chat", "talk", "ask"):
             request = " ".join(args.request) if args.cmd == "ask" else ""

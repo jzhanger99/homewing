@@ -553,3 +553,64 @@ def test_command_line_permissions(capsys):
     assert cli.main(["allow", "browser"]) == 0 and settings.load()["browser"] is True
     assert cli.main(["deny", "browser"]) == 0 and settings.load()["browser"] is False
     assert (settings.home() / "config.json").stat().st_mode & 0o077 == 0
+
+
+# --------------------------------------------------------------------- Mac app
+def app_session(*lines, model=None, site=None, monkeypatch=None, **cfg):
+    """Send lines to the engine of the Mac app, each once the one before is done, and return all it said."""
+    from homewing import app
+
+    heard = []
+
+    async def main():
+        a = app.App(heard.append)
+
+        async def yes():
+            return True
+
+        a.start_ollama = yes
+        try:
+            for line in lines:
+                if callable(line):
+                    while not line(heard):
+                        await asyncio.sleep(0.02)
+                    continue
+                await a.handle(line)
+                if line["do"] in ("ask", "listen") and not any(callable(x) for x in lines):
+                    await a.job
+        finally:
+            await a.close()
+
+    settings.save({**settings.load(), "headless": True, "speak": False, **cfg})
+    monkeypatch.setattr(agent, "get_model", lambda cfg: model)
+    monkeypatch.setattr(cli, "model_state", lambda cfg: (True, "ready"))
+    asyncio.run(asyncio.wait_for(main(), 60))
+    return heard
+
+
+def test_the_app_shows_steps_and_the_answer(site, monkeypatch):
+    model = Script(f'open "{site}/item"', 'answer "$14.50"')
+    heard = app_session({"do": "ask", "text": f"go to {site}/item and tell me what the mug costs"}, model=model, monkeypatch=monkeypatch, browser=True)
+    assert {"on": "step", "text": "Opening 127.0.0.1:" + site.rsplit(":", 1)[1]} in heard
+    assert heard[-2:] == [{"on": "answer", "text": "$14.50", "ok": True}, {"on": "idle"}]
+
+
+@pytest.mark.parametrize("reply", [{"do": "answer", "yes": False}, {"do": "answer", "yes": "true"}, {"do": "answer"}, {"do": "stop"}])
+def test_the_app_goes_on_only_after_a_clear_yes(site, monkeypatch, reply):
+    model = Script(f'open "{site}/item"', control("Delete listing"))
+    heard = app_session({"do": "ask", "text": f"go to {site}/item and delete the listing"}, lambda h: any(m["on"] == "confirm" for m in h), reply,
+                        lambda h: h[-1] == {"on": "idle"}, model=model, monkeypatch=monkeypatch, browser=True)  # fmt: skip
+    assert "Delete listing" in next(m for m in heard if m["on"] == "confirm")["what"]
+    assert not [m for m in heard if m["on"] == "answer" and m["ok"]]
+
+
+def test_the_app_does_nothing_in_the_browser_without_permission(monkeypatch):
+    heard = app_session({"do": "ask", "text": "open example.com"}, model=Script(), monkeypatch=monkeypatch)
+    assert [m["on"] for m in heard] == ["step", "error", "idle"] and "Browser control is off" in heard[1]["text"]
+
+
+def test_the_app_changes_only_its_own_switches(monkeypatch):
+    app_session({"do": "set", "key": "allow_remote", "value": True}, {"do": "set", "key": "speak", "value": True},
+                {"do": "set", "key": "browser", "value": "yes"}, monkeypatch=monkeypatch)  # fmt: skip
+    cfg = settings.load()
+    assert (cfg["allow_remote"], cfg["speak"], cfg["browser"]) == (False, True, False)

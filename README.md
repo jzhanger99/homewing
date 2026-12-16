@@ -17,6 +17,22 @@ Homewing is built on the open-source [Freefall](https://github.com/walidboulanou
 
 ## Install
 
+**On a Mac** with an Apple chip (M1 or later) and macOS 14 or later, paste this line into Terminal and press Return:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jzhanger99/homewing/main/install.sh | sh
+```
+
+A window opens that explains what Homewing does and downloads (about 5 GB). Press **Allow and set up**, and wait until it says that Homewing is ready.
+
+Then press **Control + Space** in any app, and talk or type. Escape stops it. Homewing lives in the menu bar, behind the bird. If your Mac already uses Control + Space to switch keyboards, the shortcut is Control + Shift + Space; the setup window says which.
+
+You can also download `Homewing-mac.zip` from the [latest release](https://github.com/jzhanger99/homewing/releases/latest). The app is not registered with Apple yet, so macOS blocks the first start of a copy that came through a web browser: go to System Settings > Privacy & Security and press **Open Anyway**.
+
+To remove it, quit Homewing, delete it from Applications, and delete the folders `~/Library/Application Support/Homewing` and `~/.homewing`.
+
+<details><summary><b>In a terminal, or on Linux</b></summary>
+
 You need a Mac with Apple silicon (Linux should work but is less tested), Google Chrome, and about 4 GB for the model.
 
 ```bash
@@ -40,6 +56,8 @@ homewing setup
 ```
 
 Ollama has to be running: open its app, or run `ollama serve`.
+
+</details>
 
 ## Use
 
