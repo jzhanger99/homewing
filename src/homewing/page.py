@@ -22,7 +22,7 @@ from freefall.types import Frame
 
 from . import rules, settings
 from .instant import to_url
-from .page_scripts import ACTIVE, COLLECT, DESCRIBE, TEXT
+from .page_scripts import ACTIVE, COLLECT, DESCRIBE, ITEMS, TEXT
 
 SIZE = (1280, 800)
 MAX_CONTROLS = 110
@@ -127,6 +127,10 @@ class Browser:
         self._handles: dict[int, tuple] = {}
         self._signature = ""
         self.wanted: set[str] = set()  # words of the request: controls elsewhere on the page with these are listed too
+        self.choose = None  # picks the item the request means from the page's main list: (items) -> {"says", "href"} or None
+        self.pick: dict | None = None
+        self.missing = False  # the site said that there is no page at this address
+        self._status: dict[str, int] = {}
         self.ask = None  # asks the user about a question the page put up: async (message) -> bool
         self._refused = ""  # the page's question that was answered with no
         self._inflight: dict = {}
@@ -170,6 +174,7 @@ class Browser:
         self._page = page
         page.on("request", self._began)
         page.on("dialog", self._dialog)
+        page.on("response", self._answered)
         page.on("requestfinished", lambda r: self._inflight.pop(r, None))
         page.on("requestfailed", lambda r: self._inflight.pop(r, None))
         page.on("close", lambda _: setattr(self, "_page", None) if self._page is page else None)
@@ -204,6 +209,11 @@ class Browser:
     def _began(self, request) -> None:
         if request.resource_type in ("document", "xhr", "fetch"):
             self._inflight[request] = time.monotonic()
+
+    def _answered(self, response) -> None:
+        with contextlib.suppress(Exception):  # a request from a worker has no frame
+            if response.request.is_navigation_request() and response.frame.parent_frame is None:
+                self._status[response.url.split("#")[0]] = response.status
 
     async def page(self):
         if self._page is None or self._page.is_closed():
@@ -254,6 +264,12 @@ class Browser:
                 rules.check_url(page.url, self.cfg["blocked_sites"])
         except rules.Refused:
             await page.goto("about:blank")  # a redirect led here: leave without reading anything
+        self.pick = None
+        if self.choose:
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout(3):
+                    items = await page.evaluate(ITEMS)
+                self.pick = self.choose([{k: rules.clean(v) for k, v in i.items()} for i in items])
         infos, handles, sizes = [], [], []
         further: list[tuple] = []
         for frame in page.frames[:6]:
@@ -312,6 +328,7 @@ class Browser:
         except Exception:
             self.text, self.title, self.more_below = "", "", False
         self.url = page.url
+        self.missing = self._status.get(self.url.split("#")[0]) in (404, 410)
         self.money = rules.takes_money(self.url, self.text)
         fields = [i["label"] for i in infos if i.get("editable") or i["role"] == "checkbox"]
         self.robot = rules.robot_check(self.url, self.text, fields)
@@ -333,6 +350,8 @@ class Browser:
 
     def _fits(self, info: dict) -> float:
         """How well a control that is not on screen fits the request."""
+        if self.pick and self.pick["href"] and info.get("href") == self.pick["href"]:
+            return 9
         words = {w[:6] for w in re.findall(r"[^\W_]{2,}", info["label"].lower())}
         hits = len(words & {w[:6] for w in self.wanted})
         return hits / (1 + len(words)) ** 0.5 if hits else 0.1 if PAGING.search(info["label"]) else 0

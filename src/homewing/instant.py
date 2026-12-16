@@ -74,8 +74,19 @@ def _one(text: str) -> tuple[str, str] | None:
     return None
 
 
+_PAIR = re.compile(r"^(?:which|what|who)\b[^,]*,(?: according to wikipedia,)? (?:the )?([^,]+?) or (?:the )?([^,?]+?)(?:,? (?:according to|on) wikipedia)?[?.! ]*$", re.I)
+
+
+def pair(request: str) -> tuple[str, str] | None:
+    """The two things that a request wants compared by their Wikipedia pages."""
+    m = _PAIR.match(request.strip()) if "wikipedia" in request.lower() else None
+    return (m[1].strip(), m[2].strip()) if m else None
+
+
 def steps(request: str) -> tuple[list[str], bool]:
     """Command lines to run at once, and whether they finish the request."""
+    if two := pair(request):
+        return [f'open "{SEARCH["wikipedia"]}{quote_plus(name)}"' for name in two], False
     out: list[str] = []
     site = ""
     parts = _SPLIT.split(request.strip())

@@ -85,12 +85,12 @@ The files contain text from pages you visited, so check them before sharing.
 
 Measured on 16 December 2026 with `qwen3.5:4b` on a MacBook with an M1 Pro chip and 16 GB of memory, on live public websites:
 
-| Test | Result | Typical time |
+| 30 new tasks, run once on version 0.1.2 | Result | Typical time |
 |---|---|---|
-| 30 new tasks, run once | **25 of 30** | 11 s |
-| 52 tasks that were also used to improve Homewing | 48 of 52 | 9 s |
+| 15 mixed tasks, some on sites not used before | **13 of 15** | 9 s |
+| 15 tasks on lists, missing pages and comparisons, which 0.1.2 set out to improve | **14 of 15** | 9 s |
 
-The first row is the one to expect. It was measured in two halves, 12 of 15 and then 13 of 15 after a few last improvements. The second row was measured before those. Tasks were looking up facts, reading lists, opening pages, filling in simple fields, YouTube and maps. Results vary a little from run to run. Searches of the open web are mostly left out, because search engines asked the test browser to prove it was human.
+The first row is the one to expect. The two misses there were a site that asked for proof of being human, and a figure that Homewing never found on a long page. Version 0.1.1 got 25 of 30 on other new tasks. Tasks were looking up facts, reading lists, opening pages, filling in simple fields, comparing two Wikipedia articles and maps. Results vary a little from run to run. Searches of the open web are mostly left out, because search engines asked the test browser to prove it was human.
 
 - **Small models make mistakes.** It sometimes picks the wrong item from a list, misjudges a comparison, or answers from memory instead of the page. Check answers that matter.
 - **Robot checks:** Homewing never answers them. It stops and asks you to do it in its window.

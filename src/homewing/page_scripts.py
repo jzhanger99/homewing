@@ -113,7 +113,8 @@ TEXT = r"""
 full => {
   // A list page has many articles, one for each card, so an article counts as the content only when it is alone.
   const cards = document.querySelectorAll('article');
-  let main = document.querySelector('main,[role=main]') || (cards.length === 1 ? cards[0] : null) || document.body;
+  // A wiki's own element for the article leaves out its toolbars and appeals for money.
+  let main = document.querySelector('#mw-content-text') || document.querySelector('main,[role=main]') || (cards.length === 1 ? cards[0] : null) || document.body;
   if (main && (main.innerText || '').trim().length < 200) main = document.body;
   if (!main) return '';
   if (full) return (main.innerText || '').replace(/\n{3,}/g, '\n\n').slice(0, 60000);
@@ -140,5 +141,40 @@ ACTIVE = r"""
   let el = document.activeElement;
   while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
   return el;
+}
+"""
+
+# The page's main list: the biggest group of like elements side by side, outside menus. Counting is hard for a small
+# model, so "the second book" is worked out from this.
+ITEMS = r"""
+() => {
+  const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+  const groups = new Map();
+  for (const el of document.querySelectorAll('body li, body tr, body article, body section, body div, body dd')) {
+    const text = clean(el.textContent);
+    if (text.length < 2 || el.closest('nav,header,footer,aside,[role=navigation],dialog')) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 40 || r.height < 8 || (el.checkVisibility && !el.checkVisibility())) continue;
+    const kind = el.tagName + '.' + (el.classList[0] || '');
+    if (!groups.has(el.parentElement)) groups.set(el.parentElement, new Map());
+    const here = groups.get(el.parentElement);
+    if (!here.has(kind)) here.set(kind, []);
+    here.get(kind).push([el, text]);
+  }
+  const longest = el => [...el.querySelectorAll('a[href]')].map(a => clean(a.textContent)).reduce((a, b) => b.length > a.length ? b : a, '');
+  let best = [], most = 0;
+  for (const here of groups.values()) for (const group of here.values()) {
+    if (group.length < 3) continue;
+    let score = 0;
+    for (const [el, text] of group.slice(0, 100)) score += Math.min(text.length, 200) + 2 * Math.min(longest(el).length, 80);
+    if (score > most) { most = score; best = group; }
+  }
+  return best.slice(0, 200).map(([el]) => {
+    const text = clean(el.innerText), name = longest(el);
+    const a = el.querySelector('h1 a[href],h2 a[href],h3 a[href],h4 a[href]') ||
+      [...el.querySelectorAll('a[href]')].find(a => clean(a.textContent) === name && name.length >= text.length / 4);
+    const full = a ? clean(a.getAttribute('title')) : '';
+    return {text: text.length > 400 ? text.slice(0, 200) + ' ... ' + text.slice(-190) : text, name: (full.length > name.length ? full : a ? clean(a.textContent) : '').slice(0, 200), href: a ? a.href : ''};
+  });
 }
 """

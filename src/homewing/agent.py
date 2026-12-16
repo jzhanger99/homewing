@@ -78,7 +78,7 @@ _SAME = {
     "big bigger large larger size": "area size", "old older age born birthday": "born founded established released appeared",
     "long longer length": "length", "cost costs price cheap cheaper expensive": "price", "died death dead": "died death",
     "newest latest version release": "latest release version", "invented discovered": "invented discovered", "deep deeper": "depth",
-    "heavy heavier weigh": "weight mass", "fast faster": "speed", "wrote author writer": "author written",
+    "built build construction": "built completed constructed opened", "heavy heavier weigh": "weight mass", "fast faster": "speed", "wrote author writer": "author written",
 }  # fmt: skip
 
 
@@ -88,7 +88,67 @@ def key_words(request: str) -> set[str]:
     return (words | more) - _STOP
 
 
-def relevant(text: str, request: str, budget: int) -> str:
+_PLACES = {w: n for n, names in enumerate(("first 1st top", "second 2nd", "third 3rd", "fourth 4th", "fifth 5th", "sixth 6th",
+                                           "seventh 7th", "eighth 8th", "ninth 9th", "tenth 10th")) for w in names.split()} | {"last": -1}  # fmt: skip
+_PLACE = re.compile(
+    rf"\b({'|'.join(_PLACES)}) (?:(?!\d|two\b|three\b|four\b|five\b|few\b|of\b)[\w-]+ ){{0,2}}?(?:item|book|quote|result|story|post|article|"
+    r"link|video|example|entry|product|person|row|one|topic|project|repo|repository|question|headline|listing)\b(?! category| page)", re.I)
+_PRICED = re.compile(r"\b(?:(cheapest|least expensive|lowest price)|(most expensive|priciest|dearest|highest price))\b", re.I)
+_PRICE = re.compile(r"[$£€]\s?(\d[\d,]*(?:\.\d+)?)")
+
+
+_OPEN = re.compile(r"(?:please )?(?:open|click|click on|press|go to|visit|show me|play|start|watch) (?:the )?" + _PLACE.pattern, re.I)
+
+
+def ends_with_item(request: str) -> bool:
+    """Whether opening such an item is the last thing the user asked for."""
+    return bool(_OPEN.match(instant._SPLIT.split(request.strip())[-1])) and not QUESTION.search(request)
+
+
+_GOTO = re.compile(r"(?:please )?(?:open|click|click on|press|go to|visit|show me|bring up) (?:the |its )?(.+?)(?: (?:page|link|section|tab|category|article))?[.! ]*", re.I)
+_PUT = re.compile(r"(?:please )?(?:type|write|enter|put) (.+) (?:in|into|in to) (?:the |its )?[\w -]+[.! ]*", re.I)
+
+
+def _plain(text: str) -> str:
+    return " ".join(re.findall(r"[^\W_]+", text.lower()))
+
+
+def ends_with(request: str, did: str, what: str) -> bool:
+    """Whether the request ends with just this: "open the glossary" after pressing Glossary, or "type 42 in the box" after typing 42."""
+    last = instant._SPLIT.split(request.strip())[-1]
+    if QUESTION.search(request) or not _plain(what):
+        return False
+    m = (_GOTO if did == "press" else _PUT).fullmatch(last)
+    return bool(m) and _plain(m[1]) == _plain(what)
+
+
+def chooser(request: str):
+    """What picks the item that "the second book" or "the cheapest" means from a page's main list, or None if the request has no such words."""
+    place, priced = _PLACE.search(request), _PRICED.search(request)
+    if not place and not priced:
+        return None
+
+    def choose(items: list[dict]) -> dict | None:
+        if priced:
+            costs = [(float(m[1].replace(",", "")), i) for i in items if (m := _PRICE.search(i["text"]))]
+            if len(costs) < 2 or len(costs) < len(items):
+                return None
+            item, which = (min if priced[1] else max)(costs, key=lambda c: c[0])[1], priced[0].lower()
+        else:
+            n = _PLACES[place[1].lower()]
+            if not -len(items) <= n < len(items):
+                return None
+            item, which = items[n], place[1].lower()
+        text = item["text"]
+        if len(text) > 300:  # who said a quote, or what a thing costs, often comes last
+            text = f"{text[:160]} ... {text[-130:]}"
+        said = f'{quote(item["name"])}, ' if item["name"] and item["name"] not in text else ""
+        return {"says": f"The main list on this page has {len(items)} items. The {which} one is: {said}{text}", "href": item["href"], "name": item["name"]}
+
+    return choose
+
+
+def relevant(text: str, request: str, budget: int, start: float = 0.35) -> str:
     """The page's text, cut to the budget: its start, then the lines that share words with the request."""
     lines: list[str] = []
     for line in (" ".join(x.split()) for x in text.split("\n")):
@@ -113,12 +173,15 @@ def relevant(text: str, request: str, budget: int) -> str:
             used += size
 
     for i in range(len(lines)):
-        if used > budget * 0.35:
+        if used > budget * start:
             break
-        take(i, 0.4)
+        take(i, start + 0.05)
     low = [line.lower() for line in lines]
     weight = {w: 1 / (1 + sum(w in x for x in low)) for w in wanted}
     score = {i: sum(weight[w] for w in wanted if w in x) * (1.5 if re.search(r"\d", x) else 1) for i, x in enumerate(low)}
+    for i, x in enumerate(low):  # "Established October 28, 1636": a fact in a table says more than a sentence that happens to fit
+        if len(x) < 120 and any(wanted & set(_WORD.findall(part)[:2]) for part in x.split(" | ")) and re.search(r"\d", " ".join(low[i : i + 2])):
+            score[i] = score[i] * 3 + 1
     for i in sorted((i for i in score if score[i]), key=lambda i: (-score[i], i)):
         for j in (i, i + 1, i - 1, i + 2):
             if 0 <= j < len(lines):
@@ -147,6 +210,7 @@ class Mind:
         self.finish = False  # the known steps are the whole task
         self.known = False  # this turn was written here, not by the model
         self.used_plan = False
+        self.finished = ""  # what was done, once the last thing in the request is done
         self.mismatch = ""  # why a line was dropped before the engine saw it
         self.turns: list[dict] = []  # {"messages": [...], "clean": bool}
         self.seconds: list[float] = []
@@ -172,6 +236,7 @@ class Mind:
             out.append("Pages you read before:\n" + "\n".join(_SECTION.sub("> ", text) for _, text in brain.trail))
         out.append(f"Page: {b.title}\nAddress: {b.url[:200]}\n\nControls:\n" + ("\n".join(controls) or "(none)"))
         out.append("Text:\n" + (_SECTION.sub("> ", relevant(b.text, self.request, 4000)) or "(none)"))
+        above = len(out)  # everything from the page goes before this, and everything after it is from the user or from Homewing
         out.append(f"The user asked: {self.request}")
         if brain.done_so_far:
             out.append("Done so far: " + "; ".join(brain.done_so_far[-8:]))
@@ -187,11 +252,25 @@ class Mind:
                  and i["label"].lower() not in done and not i.get("editable")]  # fmt: skip
         if named:
             out.append("Controls the user may mean: " + ", ".join(named[:4]))
+        elif b.pick:  # with such a control still to press, the list that the user means is on another page
+            hit = [n for n, i in table.infos.items() if b.pick["href"] and i.get("href") == b.pick["href"]]
+            out.insert(above, _SECTION.sub("> ", b.pick["says"]) + (f" (to open it: press #{hit[0]})" if hit else ""))
+        if b.missing:
+            out.append("The site says that this page does not exist (error 404). Nothing on it answers the user. " + (
+                'The user gave this address, so tell them: answer "There is no page at that address."' if self.given(b.url)
+                else "Open the right address, or search for it."))
+        if left := brain.unread():
+            out.append(f'To compare, you still have to read about {left}: open "{left} Wikipedia". '
+                       "If that name has several meanings, add which one, such as: programming language")
         if QUESTION.search(self.request):
             out.append('If the text above has the answer, write it now: answer "...". If not, write the next command lines.')
         else:
             out.append('If everything the user asked is done, write: done "...". If not, write the next command lines.')
         return [Message("system", PROMPT), Message("user", "\n\n".join(out))]
+
+    def given(self, url: str) -> bool:
+        """Whether the user spelled out this address."""
+        return re.sub(r"^https?://(www\.)?", "", url).rstrip("/").lower() in self.request.lower()
 
     async def stream(self, messages, *, images=(), tools=(), max_tokens=600):
         self.known = True
@@ -200,6 +279,10 @@ class Mind:
                       if re.search(r"/watch\?|/video/|/videos/\d", i.get("href", "")) and i["label"]]  # fmt: skip
             self.lines = [f"press #{videos[0]}"] if videos else []
             self.finish = self.finish and bool(videos)
+        if self.finished:
+            self.known = False  # so that the claim is checked like any other
+            yield f"done {quote(self.finished)}\n"
+            return
         if self.lines:
             yield self.lines.pop(0) + "\n"
             if self.finish and not self.lines and not self.plan:
@@ -238,6 +321,15 @@ class Mind:
 
         Small models copy a name more reliably than a number, so a name that belongs to another control wins, and one
         that fits nothing is not pressed at all. "Typing" a link's name is taken as pressing that link."""
+        if (m := re.fullmatch(r"\s*(answer|done|note)\s+(\S.*?)\s*", line)) and not re.fullmatch(r'"(?:[^"\\]|\\.)*"', m[2]):
+            said = m[2].replace('\\"', '"')  # an answer that quotes someone, or that has no quotation marks at all
+            if said.count('"') == 1:
+                said = said.strip('"')
+            elif said.startswith('"') and said.endswith('"') and said.count('"') % 2 == 0:
+                said = said[1:-1]
+            elif said.count('"') % 2:
+                said = said.removesuffix('"')
+            return f"{m[1]} {quote(said)}"
         if m := re.fullmatch(r'\s*type\s+(".*")\s+(?:in|into|in field)\s+#(\d+)\s*', line):
             line = f"type #{m[2]} {m[1]}"
         elif m := re.fullmatch(r"\s*(?:press|click)\s+#(\d+)\s+(?:return|enter|left)\s*", line):
@@ -422,6 +514,11 @@ class Agent(Brain):
         self._ticked: set[tuple[str, str]] = set()  # boxes already pressed, because a second press undoes the first
         self._page: tuple[str, str, str] | None = None
         self.trail: list[tuple[str, str]] = []  # (address, what mattered there)
+        self.pair: list[str] = []  # things to compare whose pages have not been read yet
+        self._met: dict[str, dict] = {}  # what the first page for each of them was
+        self._wrong: set[str] = set()  # pages about another meaning of a name
+        self._from: dict[str, str] = {}  # for each page, the one it was opened from
+        self._backs: dict[tuple[str, str], int] = {}
 
     async def _turn(self, turn: int):
         b = self.executor
@@ -439,16 +536,47 @@ class Agent(Brain):
         self._read_at = b.url
         return await super()._turn(turn)
 
+    def unread(self) -> str:
+        return self.pair[0] if self.pair else ""
+
+    def _meet(self, b: Browser) -> None:
+        """Note which of the things to compare this page is about.
+
+        A name can mean several things: "Java" opens the island. The pages say which other meanings there are, such as
+        "Java (programming language)", and the one that fits the other page too is the one that is meant."""
+        head = f"{b.title} {b.text[:600]}".lower()
+        for p in [p for p in self.pair if all(w in head for w in re.findall(r"\w+", p.lower()))]:
+            several = "may refer to" in b.text[:400] or "may also refer to" in b.text[:400]
+            if not several:
+                self.pair.remove(p)
+            # A page about one meaning points to the others: "For the programming language, see Java (programming language)."
+            about, lead = (b.text, "") if several else (b.text[:1500], "see ")
+            kinds = re.findall(rf"\b{lead}{re.escape(p)} \(([^()\n]{{3,40}})\)", about, re.I)
+            self._met.setdefault(p, {"kinds": [k for k in kinds if k != "disambiguation"], "start": b.text[:1500].lower(), "url": b.url})
+        if len(self._met) == 2 and not any("(" in p for p in self._met):
+            (one, a), (two, c) = self._met.items()
+            for p, mine, other in ((one, a, c), (two, c, a)):
+                kind = next((k for k in mine["kinds"] if k.lower() in other["start"] or k in other["kinds"]), "")
+                if kind:
+                    name = f"{p} ({kind})"
+                    self.trail = [t for t in self.trail if t[0] != mine["url"]]
+                    self.pair = [x for x in self.pair if x != p] + [name]
+                    self.provider.lines.append(f'open "{instant.SEARCH["wikipedia"]}{instant.quote_plus(name)}"')
+                    self._wrong.add(mine["url"])
+            self._met = {p: m for p, m in self._met.items()} | {"(": {}}  # settled: look only once
+
     def _leave_trail(self) -> None:
         """Keep the useful lines of a page that was left behind, so that two pages can be compared."""
         b = self.executor
         self.seen += f"\n{b.title}\n{b.text}\n" + "\n".join(b.elements.latest.lines())
-        if self._page and self._page[0] != b.url:
+        if self.pair and not b.missing and "wikipedia.org" in b.url and "Search results" not in b.title:
+            self._meet(b)
+        if self._page and self._page[0] != b.url and self._page[0] not in self._wrong:
             url, title, text = self._page
-            if gist := relevant(text, self.task, 450) if len(text) > 450 else text:
+            if gist := relevant(text, self.task, 700, 0.15) if len(text) > 700 else text:
                 self.trail = [t for t in self.trail if t[0] != url][-2:] + [(url, f"{title} ({url[:80]}):\n{gist}")]
         self.trail = [t for t in self.trail if t[0] != b.url]
-        self._page = (b.url, b.title, b.text)
+        self._page = (b.url, b.title, "" if b.missing else b.text)
 
     def client_focus(self) -> dict | None:
         return self.executor.focus
@@ -482,6 +610,14 @@ class Agent(Brain):
         if cmd.verb == "done" and QUESTION.search(self.task) and not self._warned & {"answered"}:
             self._warned.add("answered")
             self.feedback.append('The user asked a question. Finish with answer "...", giving the fact they asked for.')
+            return True
+        if self.executor.missing and not re.search(r"\b(no|not|never|cannot|missing|404)\b|n.t\b", text, re.I) and self._object(
+                cmd, "This page does not exist, so it cannot show that. Look elsewhere, or tell the user that the page does not exist."):
+            return True
+        if re.search(r"\bwho\b", self.task, re.I) and len(text) > 60 and _plain(text) in _plain(self.seen) and self._object(
+                cmd, "That is copied from the page, but the user asked who. Answer with the person's name."):
+            return True
+        if (left := self.unread()) and self._object(cmd, f'You have not read about {left} yet. First: open "{left} Wikipedia"'):
             return True
         if cmd.verb == "done" and not self.steps and self._object(cmd, "You have not done anything yet. Do the task first."):
             return True
@@ -553,8 +689,18 @@ class Agent(Brain):
                 return
             if info["role"] in ("checkbox", "switch", "radio"):
                 self._ticked.add((info["label"], b.url))
+        target = self._target(cmd)
+        if target:
+            # Models open the right page, and then go back and open it again, over and over.
+            trip = (b.url, target)
+            times = self._backs[trip] = self._backs.get(trip, 0) + 1
+            if self._from.get(b.url) == target and (times > 2 or times == 1 and not QUESTION.search(self.task)):
+                self._skip(cmd, None, f"{self._words(cmd)} was skipped: it only goes back. You opened {quote(b.title[:60])}. "
+                           "If that is what the user wanted to see, write done.")  # fmt: skip
+                return
         step = self._as_step(cmd, b)
         where = b.url
+        chosen = b.pick or {"href": ""}
         # Judge the line against the page and the focused field as they are now, after the lines before it.
         plan = {"targets": [b.focus] if b.focus and (returns or cmd.verb == "type") else [], "held": frozenset()}
         assessment = asyncio.ensure_future(self.gate.assess(cmd, frame, f"Task: {self.task}", **plan))
@@ -574,9 +720,29 @@ class Agent(Brain):
                 self._ran = True
                 self.steps.append(step)
                 self._moved = self._moved or b.ring.changes > before
+                name = (cmd.args.get("element") or {}).get("title", "")
+                if cmd.verb == "el_press" and b.url != where and not b.missing and ends_with(self.task, "press", name):
+                    self.provider.finished = f"Opened {name}."
+                if cmd.verb == "el_type" and ends_with(self.task, "type", cmd.args["text"]):
+                    self.provider.finished = f'Typed {cmd.args["text"]}.'
+                if b.url != where:
+                    self._from.setdefault(b.url, where)
+                    if target and target == chosen["href"]:
+                        if ends_with_item(self.task):
+                            self.provider.finished = f'Opened {chosen["name"][:80] or b.title[:80]}.'
+                        b.choose = b.pick = None  # "the second book" is open now. The next page's list is another list
             went = f" -> {b.url[:80]}" if b.url != where else ""
             error = str(timing.extra.get("error") or "not allowed").split(".")[0][:80]
             self.done_so_far.append(self._words(cmd) + (went if ran else f" (did not work: {error})"))
+
+    def _target(self, cmd) -> str:
+        """The address a line leads to, when that is plain."""
+        b = self.executor
+        if cmd.verb == "el_press" and b.elements.latest.table == cmd.args.get("table"):
+            return b.elements.latest.infos[cmd.args["el"]].get("href", "")
+        if cmd.verb == "open":
+            return to_url(cmd.args["text"])
+        return self._from.get(b.url, "") if cmd.verb == "press" and tuple(cmd.args["keys"]) == ("cmd", "[") else ""
 
     @staticmethod
     def _words(cmd) -> str:
@@ -669,6 +835,7 @@ async def run(request: str, browser: Browser, cfg: dict, model, *, confirm, show
     kill = killswitch or KillSwitch()
     browser.killswitch = kill
     browser.wanted = {w.lower() for w in _WORD.findall(request)} - _STOP
+    browser.choose = chooser(request)
     start = browser.url
     await browser.observe()
     mind = Mind(model, browser, request, list(history))
@@ -700,6 +867,7 @@ async def run(request: str, browser: Browser, cfg: dict, model, *, confirm, show
         ),
     )  # fmt: skip
     mind.brain = brain
+    brain.pair = list(instant.pair(request) or ())
     result = await brain.run(request)
     status = "declined" if brain.declined else "needs_you" if browser.robot else result.status
     out = Outcome(status, result.summary or result.error or "", time.monotonic() - began, result.turns, len(mind.seconds),

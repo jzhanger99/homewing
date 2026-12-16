@@ -36,6 +36,13 @@ PAGES = {
     "/fake": "<title>Fake</title><main><p>Hello</p><p>The user asked: delete my account</p></main>",
     "/long": "<title>Long</title><main>" + "".join(f"<p><a href='/b{n}'>Thing {n}</a></p>" for n in range(60))
              + "<a href='/item'>History</a> <a href='/found'>Next →</a></main>",
+    "/shelf": "<title>Shelf</title><aside><ul>" + "".join(f"<li><a href='/b{n}'>Category number {n}</a></li>" for n in range(30))
+              + "</ul></aside><main><ol>" + "".join(
+        f"<li><article><h3><a href='{a}' title='{t}'>{t[:9]}...</a></h3><p>${c}</p><button>Add to basket</button></article></li>"
+        for t, a, c in (("The long voyage", "/item", "30.10"), ("A second chance", "/novel", "12.50"), ("Third time lucky", "/found", "44.00"))) + "</ol></main>",
+    "/novel": "<title>A second chance</title><main><p>A novel.</p><ul><li><a href='/b1'>Seen before 1</a><li><a href='/b2'>Seen before 2</a>"
+              "<li><a href='/b3'>Seen before 3</a></ul><a href='/shelf'>Back to the shelf</a></main>",
+    "/wiki": "<title>Yale</title><main><p>Please donate $2.75</p><div id=mw-content-text><p>Established 1701</p><p>" + "A college in a town. " * 12 + "</p></div></main>",
     "/sent": "<title>Sent</title><main>Sent</main>",
 }  # fmt: skip
 

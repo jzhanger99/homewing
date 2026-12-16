@@ -141,16 +141,20 @@ def rate(task: str, good: bool) -> None:
 def export(out: Path, only_good: bool = False) -> dict[str, int]:
     """Write train.jsonl and valid.jsonl in the chat format that mlx-lm, Axolotl, Unsloth and others read.
 
-    A task's turns stay together, so that valid.jsonl holds only tasks the training never saw."""
+    Everything from one request stays together, however often it was asked, so that valid.jsonl holds only requests the
+    training never saw. Exact repeats are left out."""
     rows = [r for r in _read("training.jsonl")
             if (r["rating"] == "good" if only_good else r["outcome"] == "done" and r["rating"] != "bad")]  # fmt: skip
     tasks = list(dict.fromkeys(r["task"] for r in rows))
     if not tasks:
         return {"tasks": 0, "train": 0, "valid": 0}  # and leave an earlier export alone
-    held_out = set(tasks[9::10]) or set(tasks[-1:] if len(tasks) > 1 else [])
+    asked = {r["task"]: " ".join(re.findall(r"\w+", r["request"].lower())) for r in rows}
+    requests = list(dict.fromkeys(asked.values()))
+    held_out = set(requests[9::10]) or set(requests[-1:] if len(requests) > 1 else [])
+    rows = list({json.dumps(r["messages"]): r for r in rows}.values())
     out.mkdir(parents=True, exist_ok=True)
     counts = {}
-    for name, keep in (("train", lambda t: t not in held_out), ("valid", lambda t: t in held_out)):
+    for name, keep in (("train", lambda t: asked[t] not in held_out), ("valid", lambda t: asked[t] in held_out)):
         lines = [json.dumps({"messages": r["messages"]}) + "\n" for r in rows if keep(r["task"])]
         settings.write_private(out / f"{name}.jsonl", "".join(lines))
         counts[name] = len(lines)

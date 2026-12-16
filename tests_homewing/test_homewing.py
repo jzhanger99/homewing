@@ -365,6 +365,126 @@ def test_a_blank_never_swallows_another_instruction():
         assert learn.recall("shop for spoon" + more, "http://s/") is None
 
 
+# ------------------------------------------------- facts that code works out
+@pytest.mark.parametrize("request_, name", [
+    ("tell me the title of the first book", "The long voyage"),
+    ("what does the second book cost", "A second chance"),
+    ("who wrote the last book on the page", "Third time lucky"),
+    ("which book is the cheapest", "A second chance"),
+    ("what is the most expensive book", "Third time lucky"),
+])  # fmt: skip
+def test_counting_and_prices_are_worked_out(site, request_, name):
+    model = Script('answer "ok"')
+    go(request_, model, start=site + "/shelf")
+    said = re.search(r"The main list on this page has 3 items\..*", model.prompts[0])[0]
+    assert name in said and re.search(r"press #\d+", said)
+    assert model.prompts[0].index(said) < model.prompts[0].index("The user asked:")  # it is the page's words
+
+
+@pytest.mark.parametrize("request_", ["who was the first president", "read me the first two books", "open the first category page"])
+def test_other_firsts_are_left_to_the_model(request_):
+    assert agent.chooser(request_) is None
+
+
+def test_the_end_of_a_long_item_is_kept():
+    items = [{"text": "word " * 90 + "by Marilyn Monroe", "name": "", "href": ""}]
+    assert agent.chooser("who said the first quote")(items)["says"].endswith("by Marilyn Monroe")
+
+
+@pytest.mark.parametrize("written, read", [
+    ('answer "Life is good." by Mark Twain"', '"Life is good." by Mark Twain'),
+    ('answer "Mark Twain said "Life is good.""', 'Mark Twain said "Life is good."'),
+    ("answer Mark Twain", "Mark Twain"),
+    ('answer "Mark Twain', "Mark Twain"),
+    ('answer "He said \\"yes\\" twice"', 'He said "yes" twice'),
+])  # fmt: skip
+def test_answers_that_quote_someone_are_understood(site, written, read):
+    out, _, _ = go("who said it", Script(written), start=site)
+    assert (out.status, out.text) == ("done", read)
+
+
+def test_opening_the_named_item_ends_the_task(site):
+    def second(prompt):
+        return f"press #{re.search(r'to open it: press #([0-9]+)', prompt)[1]}"
+
+    model = Script(second, 'press #1')
+    out, title, _ = go("open the second book", model, start=site + "/shelf")
+    assert (out.status, out.text, title) == ("done", "Opened A second chance.", "A second chance")
+    assert len(model.prompts) == 1
+
+
+@pytest.mark.parametrize("request_, did, what, ends", [
+    ("Go to example.com and open the Key Presses page", "press", "Key Presses", True),
+    ("open the glossary", "press", "Glossary", True),
+    ("open the glossary", "press", "Index", False),
+    ("open the glossary and tell me the first word", "press", "Glossary", False),
+    ("Go to example.com/login and type tomsmith in the username field", "type", "tomsmith", True),
+    ("type Ann in the name field and ann@example.com in the email field", "type", "Ann", False),
+    ("type Ann in the name field and press send", "type", "Ann", False),
+])  # fmt: skip
+def test_knowing_when_the_last_thing_is_done(request_, did, what, ends):
+    assert agent.ends_with(request_, did, what) is ends
+
+
+def test_typing_what_was_asked_ends_the_task(site):
+    model = Script(control("Email", 'type #{n} "ann"'))
+    out, _, _ = go("type ann in the email field", model, start=site + "/login")
+    assert (out.status, out.text, len(model.prompts)) == ("done", "Typed ann.", 1)
+
+
+def test_who_is_answered_with_a_name(site):
+    copied = "A college in a town. " * 5
+    model = Script(f'answer "{copied.strip()}"', 'answer "Elihu Yale"')
+    out, _, _ = go("who founded the college", model, start=site + "/wiki")
+    assert out.text == "Elihu Yale"
+
+
+def test_going_straight_back_is_not_progress(site):
+    model = Script(control("Blue mug"), "press cmd+[", 'done "Opened"')
+    out, title, _ = go("show me a nice mug", model, start=site)
+    assert (out.status, title) == ("done", "Blue mug") and "it only goes back" in model.prompts[2]
+
+
+def test_a_missing_page_is_said_to_be_missing(site):
+    model = Script('answer "It was built long ago"', 'answer "There is no page at that address."')
+    out, _, _ = go(f"go to {site}/castle and tell me when it was built", model)
+    assert "does not exist" in model.prompts[0] and "tell them" in model.prompts[0]
+    assert out.text == "There is no page at that address."
+
+
+def test_a_wiki_article_is_read_without_its_banners(site):
+    model = Script('answer "1701"')
+    go("when was it established", model, start=site + "/wiki")
+    assert "Established 1701" in model.prompts[0] and "donate" not in model.prompts[0]
+
+
+@pytest.mark.parametrize("request_, two", [
+    ("Which is older, Python or Java, according to Wikipedia?", ("Python", "Java")),
+    ("Which is higher according to Wikipedia, the Matterhorn or Mont Blanc?", ("Matterhorn", "Mont Blanc")),
+    ("Which is older, Python or Java?", None),
+    ("Look up Sweden on Wikipedia and tell me how many people live there", None),
+])  # fmt: skip
+def test_pairs(request_, two):
+    assert instant.pair(request_) == two
+
+
+def test_a_comparison_finds_the_meaning_that_fits_both():
+    from types import SimpleNamespace as Of
+
+    me = Of(pair=["Python", "Java"], _met={}, trail=[], _wrong=set(), provider=Of(lines=[]))
+    wiki = "https://en.wikipedia.org/wiki/"
+    agent.Agent._meet(me, Of(title="Python", url=wiki + "Python", text="Python may refer to:\nPython (genus)\nPython (programming language)"))
+    assert me.pair == ["Python", "Java"]
+    agent.Agent._meet(me, Of(title="Java", url=wiki + "Java", text="Java is an island. For the programming language, see Java (programming language)."))
+    assert me.pair == ["Python (programming language)", "Java (programming language)"] and len(me.provider.lines) == 2
+
+
+def test_facts_in_a_table_come_first():
+    page = "Intro\n" + "Some long story about how the older college was founded and grew. " * 4 + "\n" + "filler line here\n" * 40
+    page += "Established October 28, 1636\n" + "An older tale of 1900 was told. " * 60
+    assert "Established October 28, 1636" in agent.relevant(page, "which is older", 500, 0.15)
+
+
 # -------------------------------------------------------------------- training
 def test_training_examples_hold_every_control_they_mention(site, tmp_path):
     model = Script('press #77', control("Search shop", 'type #{n} "mug"\npress return'), 'answer "$14.50"')
@@ -377,6 +497,16 @@ def test_training_examples_hold_every_control_they_mention(site, tmp_path):
         assert (system["role"], user["role"], reply["role"]) == ("system", "user", "assistant")
         for n in re.findall(r"#(\d+)", reply["content"]):
             assert f"#{n} " in user["content"]
+
+
+def test_held_back_examples_come_from_requests_that_training_never_saw(tmp_path):
+    for n in range(40):  # twelve requests, asked again and again
+        turn = [{"role": "user", "content": f"page {n // 2} request {n % 12}"}]
+        learn.save_examples(f"Request {n % 12}{'!' * (n % 2)}", [turn, turn], "done")
+    counts = learn.export(tmp_path / "out")
+    train, valid = ({json.loads(x)["messages"][0]["content"].split()[-1] for x in (tmp_path / "out" / f).read_text().splitlines()}
+                    for f in ("train.jsonl", "valid.jsonl"))  # fmt: skip
+    assert valid and not train & valid and counts["train"] + counts["valid"] == 40  # each turn was saved twice
 
 
 def test_an_empty_export_leaves_an_earlier_one_alone(tmp_path):
