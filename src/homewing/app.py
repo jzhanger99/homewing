@@ -26,7 +26,9 @@ from . import cli, settings
 
 OLLAMA = "https://github.com/ollama/ollama/releases/download/v0.40.22/ollama-darwin.tgz"
 OLLAMA_SHA256 = "52d17a0e4611b998c30aab437361a93503e0a9d0c9dc89e8f7eec21794aaa042"
-CHROME = [Path("/Applications/Google Chrome.app"), Path.home() / "Applications/Google Chrome.app"]
+# The app has a browser of its own: Chrome for Testing, as Playwright ships it. When an app starts the user's normal
+# Chrome, Chrome reads a file in that Chrome's folder and links to its own program, and macOS reports both as the app's doing.
+CHANNEL = "chromium"
 SWITCHES = {*settings.PERMISSIONS, "speak"}
 
 
@@ -40,6 +42,18 @@ def plain(step: str) -> str:
         if step.startswith(start):
             return words + step[len(start):]
     return "Working"
+
+
+def browsers() -> Path:
+    return settings.home() / "browsers"
+
+
+def has_browser() -> bool:
+    import playwright
+
+    known = json.loads((Path(playwright.__file__).parent / "driver/package/browsers.json").read_text())["browsers"]
+    revision = next(b["revision"] for b in known if b["name"] == "chromium")
+    return (browsers() / f"chromium-{revision}" / "INSTALLATION_COMPLETE").exists()
 
 
 class App:
@@ -62,7 +76,7 @@ class App:
             missing.append("model")
         if is_local(cfg["stt"]) and problem(cfg["stt"]):
             missing.append("speech")
-        if cfg["channel"] == "chrome" and not any(p.exists() for p in CHROME):
+        if CHANNEL == "chromium" and not has_browser():
             missing.append("browser")
         return {"on": "state", "missing": missing, **{k: cfg[k] for k in sorted(SWITCHES)}}
 
@@ -140,11 +154,14 @@ class App:
             await asyncio.to_thread(local_speech.install, cfg["stt"], lambda part: self._progress("Getting speech recognition", part, 1))
         if "browser" in missing:
             self._progress("Getting a browser")
-            p = await asyncio.create_subprocess_exec(sys.executable, "-m", "playwright", "install", "chromium",
-                                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # fmt: skip
-            if await p.wait():
-                raise RuntimeError("The browser could not be downloaded. Installing Google Chrome also works.")
-            settings.save({**settings.load(), "channel": "chromium"})
+            p = await asyncio.create_subprocess_exec(sys.executable, "-m", "playwright", "install", "--no-shell", "chromium",
+                                                     env={**os.environ, "PLAYWRIGHT_BROWSERS_PATH": str(browsers())},
+                                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)  # fmt: skip
+            async for line in p.stdout:
+                if m := re.search(rb"(\d+)% of", line):
+                    self._progress("Getting a browser", int(m[1]), 100)
+            if await p.wait() or not has_browser():
+                raise RuntimeError("The browser could not be downloaded. Check your internet connection and try again.")
         self.send(self.state())
 
     # ------------------------------------------------------------- working
@@ -152,7 +169,9 @@ class App:
         if self.session is None:
             if not await self.start_ollama():
                 raise RuntimeError("Ollama, which runs the model, is not installed. Open Homewing's setup.")
-            s = cli.Session(settings.load(), quiet=True)
+            if CHANNEL == "chromium":
+                os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers())
+            s = cli.Session({**settings.load(), "channel": CHANNEL}, quiet=True)
             s.confirm, s.tell = self._confirm, lambda step: self.send({"on": "step", "text": plain(step)})
             await s.__aenter__()
             self.session = s

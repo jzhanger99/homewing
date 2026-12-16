@@ -146,7 +146,7 @@ class Browser:
         channel = self.cfg["channel"]
         try:
             self._ctx = await self._pw.chromium.launch_persistent_context(
-                str(settings.home() / "browser-profile"),
+                str(settings.home() / ("browser-profile" if channel == "chrome" else f"browser-profile-{channel}")),  # a profile fits one browser
                 channel=None if channel == "chromium" else channel,
                 headless=self.cfg["headless"],
                 chromium_sandbox=True,  # Playwright turns Chrome's sandbox off by default

@@ -22,7 +22,11 @@ final class Engine {
     private var program: URL { folder.appendingPathComponent("bin/homewing") }
     private var ready: URL { folder.appendingPathComponent("ready") }
 
-    var installed: Bool { FileManager.default.fileExists(atPath: ready.path) }
+    /// Which engine this app carries. A rebuilt app with the same version number still brings its own.
+    private let build = Bundle.main.object(forInfoDictionaryKey: "HomewingEngine") as? String ?? appVersion
+
+    var installed: Bool { (try? String(contentsOf: ready, encoding: .utf8)) == build }
+    var installedBefore: Bool { ((try? FileManager.default.contentsOfDirectory(atPath: home.path)) ?? []).contains { $0.hasPrefix("engine-") } }
 
     /// Puts Python and Homewing in a folder of their own. Nothing else on the Mac is touched.
     func install() throws {
@@ -35,7 +39,7 @@ final class Engine {
         let wheel = try files.contentsOfDirectory(at: resources, includingPropertiesForKeys: nil).first { $0.pathExtension == "whl" }!
         try run(["venv", "--quiet", "--python", "3.12", "--python-preference", "only-managed", folder.path])
         try run(["pip", "install", "--quiet", "--python", folder.appendingPathComponent("bin/python").path, "homewing[voice,local-stt] @ \(wheel.absoluteURL.absoluteString)"])
-        files.createFile(atPath: ready.path, contents: nil)
+        try build.write(to: ready, atomically: true, encoding: .utf8)
     }
 
     private func run(_ arguments: [String]) throws {
@@ -408,8 +412,9 @@ struct MainView: View {
 
     @ViewBuilder private var start: some View {
         line("lock.fill", "Private", "The AI runs on this Mac. Your voice and requests are not sent to an AI company, and there is nothing to pay.")
-        line("macwindow", "Its own browser window", "It opens, reads, clicks and types there, not in your normal browser. It asks before steps that look hard to undo.")
-        line("arrow.down.circle.fill", "One download", "About 5 GB the first time, for the AI and the parts that run it.")
+        line("macwindow", "Its own browser", "It opens, reads, clicks and types there. It does not use your normal browser or its sign-ins. It asks before steps that look hard to undo.")
+        if model.engine.installedBefore { line("arrow.down.circle.fill", "An update to finish", "Up to 300 MB. What you already have is kept.") }
+        else { line("arrow.down.circle.fill", "One download", "About 5 GB the first time, for the AI, its browser and the parts that run it.") }
         Button { model.prepare() } label: { Text("Allow and set up").frame(maxWidth: .infinity) }
             .buttonStyle(.borderedProminent).controlSize(.large).keyboardShortcut(.defaultAction)
     }

@@ -584,6 +584,7 @@ def app_session(*lines, model=None, site=None, monkeypatch=None, **cfg):
     settings.save({**settings.load(), "headless": True, "speak": False, **cfg})
     monkeypatch.setattr(agent, "get_model", lambda cfg: model)
     monkeypatch.setattr(cli, "model_state", lambda cfg: (True, "ready"))
+    monkeypatch.setattr(app, "CHANNEL", "chrome")  # the tests use the browser that is there
     asyncio.run(asyncio.wait_for(main(), 60))
     return heard
 
@@ -614,3 +615,13 @@ def test_the_app_changes_only_its_own_switches(monkeypatch):
                 {"do": "set", "key": "browser", "value": "yes"}, monkeypatch=monkeypatch)  # fmt: skip
     cfg = settings.load()
     assert (cfg["allow_remote"], cfg["speak"], cfg["browser"]) == (False, True, False)
+
+
+def test_the_app_asks_for_its_own_browser_and_not_the_users_chrome(monkeypatch):
+    from homewing import app
+
+    monkeypatch.setattr(cli, "model_state", lambda cfg: (True, "ready"))
+    a = app.App(lambda m: None)
+    assert app.CHANNEL == "chromium" and "browser" in a.state()["missing"]
+    monkeypatch.setattr(app, "has_browser", lambda: True)
+    assert "browser" not in a.state()["missing"]
