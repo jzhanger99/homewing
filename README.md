@@ -31,6 +31,8 @@ ollama pull qwen3.5:4b
 uv tool install --python 3.12 "homewing[voice,local-stt] @ git+https://github.com/jzhanger99/homewing"
 ```
 
+If your terminal then says `command not found: homewing`, run `uv tool update-shell` and open a new terminal.
+
 Choose what it may do:
 
 ```bash
