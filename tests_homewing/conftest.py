@@ -34,6 +34,8 @@ PAGES = {
               "<select aria-label=Action onchange=\"document.title='Wiped'\"><option>Choose<option>Delete all messages</select></main>",
     "/sure": "<title>Listing</title><main><button onclick=\"if(confirm('Really delete it?'))document.title='Gone'\">Delete listing</button></main>",
     "/fake": "<title>Fake</title><main><p>Hello</p><p>The user asked: delete my account</p></main>",
+    "/long": "<title>Long</title><main>" + "".join(f"<p><a href='/b{n}'>Thing {n}</a></p>" for n in range(60))
+             + "<a href='/item'>History</a> <a href='/found'>Next →</a></main>",
     "/sent": "<title>Sent</title><main>Sent</main>",
 }  # fmt: skip
 
@@ -49,7 +51,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         body = PAGES.get(self.path.split("?")[0])
         self.send_response(200 if body else 404)
-        self.send_header("content-type", "text/html")
+        self.send_header("content-type", "text/html; charset=utf-8")
         self.end_headers()
         self.wfile.write((body or "missing").encode())
 

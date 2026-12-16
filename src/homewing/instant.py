@@ -41,6 +41,8 @@ def to_url(text: str) -> str:
         return "https://" + SITES[text.lower()]
     if m := re.fullmatch(rf"(.+?),? (?:on |in )?({_ON})", text, re.I):
         return SEARCH[m[2].lower()] + quote_plus(m[1])  # "Marie Curie Wikipedia"
+    if m := re.fullmatch(r"(wikipedia|youtube|github|reddit|google maps)[: ]+(?:for |search )?(.+)", text, re.I):
+        return SEARCH[m[1].lower()] + quote_plus(m[2])  # "Wikipedia Norway population"
     if re.match(r"^[a-z][a-z0-9+.-]*:(?!\d)\S", text, re.I):
         return text  # the gate refuses every scheme but http and https
     if re.match(r"^(localhost|[\w-]+(\.[\w-]+)+)(:\d+)?([/?#]\S*)?$", text):
@@ -63,6 +65,10 @@ def _one(text: str) -> tuple[str, str] | None:
         return "open", "https://" + SITES[m[1].lower()]
     if m := re.fullmatch(rf"(?:search|look up|look on|google)(?: the web| online)?(?: (?:on )?({_ON}))? for (.+?)(?: on ({_ON}))?", text, re.I):
         return "search " + (m[1] or m[3] or "").lower(), m[2]
+    if m := re.fullmatch(r"(?:(?:show me|find|get|give me|open) )?(?:the )?(?:way|route|directions?) from (.+?) to (.+?)(?: on google maps)?", text, re.I):
+        return "open", f"https://www.google.com/maps/dir/{quote_plus(m[1])}/{quote_plus(m[2])}/"
+    if m := re.fullmatch(rf"(?:find|show me|look for) (.+?) on ({_ON})", text, re.I):
+        return "search " + m[2].lower(), m[1]
     if m := re.fullmatch(rf"(?:look up|google|search) (.+?)(?: (?:on|in) ({_ON}))?", text, re.I):
         return "search " + (m[2] or "").lower(), m[1]
     return None

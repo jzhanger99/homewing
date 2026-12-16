@@ -37,6 +37,8 @@ KEYS = {
     "right": "ArrowRight", "pageup": "PageUp", "pagedown": "PageDown", "home": "Home", "end": "End",
 }  # fmt: skip
 MOVES = {("cmd", "["): "go_back", ("cmd", "]"): "go_forward", ("cmd", "r"): "reload"}
+MAX_FURTHER = 40  # controls further down or up the page that fit the request
+PAGING = re.compile(r"^\W*(next|previous|older|newer|more|(?:show|load|see|view) (?:more|all))\b", re.I)
 SIGNATURE = (
     "() => [location.href, document.readyState, document.getElementsByTagName('*').length,"
     " document.body ? document.body.innerText.length : 0].join(' ')"
@@ -79,11 +81,14 @@ class PageTable(ElementTable):
 
     infos: dict[int, dict]
 
-    def lines(self, space: str = "pixels", limit: int = MAX_CONTROLS) -> list[str]:
-        out = []
+    def lines(self, space: str = "pixels", limit: int = MAX_CONTROLS + MAX_FURTHER) -> list[str]:
+        out, away = [], False
         shown = [self.infos[n]["label"] for n in list(self.elements)[:limit]]
         for n in list(self.elements)[:limit]:
             i = self.infos[n]
+            if i["away"] and not away:
+                away = True
+                out.append("Elsewhere on this page:")
             line = f'#{n} {i["role"]} "{i["label"]}"'
             if i["near"] and i["near"] != i["label"] and (not i["label"] or shown.count(i["label"]) > 1):
                 line += f' in "{i["near"]}"'
@@ -121,6 +126,7 @@ class Browser:
         self._pw = self._ctx = self._page = None
         self._handles: dict[int, tuple] = {}
         self._signature = ""
+        self.wanted: set[str] = set()  # words of the request: controls elsewhere on the page with these are listed too
         self.ask = None  # asks the user about a question the page put up: async (message) -> bool
         self._refused = ""  # the page's question that was answered with no
         self._inflight: dict = {}
@@ -249,6 +255,7 @@ class Browser:
         except rules.Refused:
             await page.goto("about:blank")  # a redirect led here: leave without reading anything
         infos, handles, sizes = [], [], []
+        further: list[tuple] = []
         for frame in page.frames[:6]:
             try:
                 async with asyncio.timeout(4):
@@ -269,7 +276,7 @@ class Browser:
                 continue
             links: dict[str, str] = {}  # a card often links its picture and its title to the same place: list one
             for i, row in enumerate(rows):
-                if row and len(infos) < MAX_CONTROLS:
+                if row:
                     info, box = tidy(row[0]), row[1]
                     info["site"] = urlsplit(frame.url).hostname or ""
                     if info["role"] == "link" and info["label"]:
@@ -277,12 +284,23 @@ class Browser:
                         if before and before.startswith(name):
                             continue
                         links[info["href"]] = info["label"]
+                    info["away"] = not -box["h"] < box["y"] + dy < SIZE[1]
+                    if info["away"]:
+                        further.append((info, (found, i)))
+                        continue
+                    if len(infos) >= MAX_CONTROLS:
+                        continue
                     x, y = max(0, box["x"] + dx), max(0, box["y"] + dy)
                     w, h = min(box["w"], SIZE[0] - x), min(box["h"], SIZE[1] - y)
                     if w >= 2 and h >= 2:
                         infos.append(info)
                         handles.append((found, i))
                         sizes.append({"x": x, "y": y, "w": w, "h": h})
+        for info, handle in sorted(further, key=lambda f: -self._fits(f[0]))[:MAX_FURTHER]:
+            if self._fits(info):
+                infos.append(info)
+                handles.append(handle)
+                sizes.append({"x": 0, "y": 0, "w": 2, "h": 2})  # nothing here goes by position
         try:
             async with asyncio.timeout(5):
                 self.text = rules.clean(await page.evaluate(TEXT, True))
@@ -313,6 +331,12 @@ class Browser:
         self.elements.put(table)
         return self.ring.push(Frame(shot, *SIZE, t=self.clock.now(), changed=changed), seq=self._count)
 
+    def _fits(self, info: dict) -> float:
+        """How well a control that is not on screen fits the request."""
+        words = {w[:6] for w in re.findall(r"[^\W_]{2,}", info["label"].lower())}
+        hits = len(words & {w[:6] for w in self.wanted})
+        return hits / (1 + len(words)) ** 0.5 if hits else 0.1 if PAGING.search(info["label"]) else 0
+
     async def _shot(self, page) -> bytes:
         if not self.cfg["see_screen"]:
             return b""
@@ -323,13 +347,14 @@ class Browser:
 
     async def _focused(self, page, table: PageTable) -> dict | None:
         """The table's element that has keyboard focus, for the safety gate."""
-        for n, (found, i) in self._handles.items():
-            if table.infos[n].get("editable") or table.infos[n]["role"] in ("button", "link"):
-                try:
-                    if await found.evaluate("(a, i) => a[i] === a[i].getRootNode().activeElement", i):
-                        return table.elements[n]
-                except Exception:
-                    continue
+        for found in {id(f): f for f, _ in self._handles.values()}.values():  # one list for each frame
+            try:
+                at = await found.evaluate("a => a.findIndex(el => el === el.getRootNode().activeElement)")
+            except Exception:
+                continue
+            for n, (f, i) in self._handles.items():
+                if f is found and i == at and (table.infos[n].get("editable") or table.infos[n]["role"] in ("button", "link")):
+                    return table.elements[n]
         return None
 
     # --------------------------------------------------------------- acting

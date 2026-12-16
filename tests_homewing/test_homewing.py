@@ -64,6 +64,8 @@ def go(request, model, start=None, allow=False, **cfg):
     ("Open YouTube, search for jazz and play the first video", 2, True, "search_query=jazz"),
     ("open example.com and search for socks", 1, False, "https://example.com"),
     ("On Wikipedia, find out when Marie Curie was born", 1, False, "https://en.wikipedia.org"),
+    ("Find museums in Denver on Google Maps", 1, True, "maps/search/museums+in+Denver"),
+    ("Show me the way from Boston to New York on Google Maps", 1, True, "maps/dir/Boston/New+York"),
     ("go back", 1, True, "cmd+["),
     ("What is the weather in Chicago?", 0, False, ""),
     ("open the settings and turn on dark mode", 0, False, ""),
@@ -77,6 +79,7 @@ def test_instant_steps(request_, count, whole, has):
 def test_addresses():
     assert instant.to_url("github.com/x") == "https://github.com/x"
     assert instant.to_url("Marie Curie Wikipedia").startswith("https://en.wikipedia.org/w/index.php?search=Marie+Curie")
+    assert instant.to_url("Wikipedia Norway population").startswith("https://en.wikipedia.org/w/index.php?search=Norway")
     assert instant.to_url("best pizza").startswith("https://duckduckgo.com")
 
 
@@ -142,6 +145,35 @@ def test_a_name_corrects_a_wrong_number_and_an_unknown_name_is_not_pressed(site)
     model = Script('press #1 "Red mug"', 'answer "There is none"')
     _, title, _ = go("open the red mug", model, start=site)
     assert title == "Home" and "is not called" in model.prompts[1]
+
+
+@pytest.mark.parametrize("request_, name, title_", [("open the history section", "History", "Blue mug"), ("go to the next page", "Next →", "Results")])
+def test_controls_further_down_the_page_can_be_pressed(site, request_, name, title_):
+    model = Script(control(name), 'done "ok"')
+    _, title, _ = go(request_, model, start=f"{site}/long")
+    assert title == title_ and 'link "Thing 59"' not in model.prompts[0]
+
+
+def test_a_control_named_in_the_request_is_pointed_out(site):
+    model = Script('say "x"')
+    go("open the blue mug page", model, start=site)
+    assert re.search(r'Controls the user may mean: #\d+ "Blue mug"\n', model.prompts[0])
+
+
+def test_the_right_line_is_kept_when_the_page_uses_another_word():
+    text = "\n".join(f"Line {n} about fjords and ferries of Norway" for n in range(400)) + "\nThe population is 5.6 million"
+    assert "5.6 million" in agent.relevant(text, "Which has more people, Norway or Denmark?", 1500)
+
+
+def test_a_control_named_from_the_text_is_listed_next_time(site):
+    model = Script('press #1 "Thing 59"', lambda p: "say \"listed\"" if 'link "Thing 59"' in p else "say \"missing\"")
+    assert go("open the final one", model, start=f"{site}/long")[0].text == "listed"
+
+
+def test_one_page_is_read_before_the_next_is_opened(site):
+    model = Script(f'open "{site}/item"\nopen "{site}/found"', 'answer "$14.50"')
+    _, title, _ = go("what does the mug cost", model, start=site, allow=True)
+    assert title == "Blue mug" and "Price: $14.50" in model.prompts[1]
 
 
 def test_a_box_is_not_ticked_twice(site):

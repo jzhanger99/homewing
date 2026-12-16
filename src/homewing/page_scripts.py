@@ -17,15 +17,17 @@ COLLECT = r"""
     return r.width > 40 && r.height > 20 && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth &&
       (!m.checkVisibility || m.checkVisibility({opacityProperty: true, visibilityProperty: true}));
   });
-  return els.filter(el => {
+  const on = el => { const r = el.getBoundingClientRect(); return r.bottom >= 0 && r.top <= innerHeight; };
+  const usable = els.filter(el => {
     const r = el.getBoundingClientRect();
-    if (r.width < 4 || r.height < 4 || r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth)
-      return false;
+    if (r.width < 4 || r.height < 4 || r.bottom + scrollY < 0 || r.right < 0 || r.left > innerWidth) return false;
     if (el.disabled || el.type === 'hidden') return false;
     if (el.checkVisibility && !el.checkVisibility({opacityProperty: true, visibilityProperty: true})) return false;
     // Skip what an open popup covers: it cannot be clicked, and listing it misleads the model.
     return !modals.length || modals.some(m => m.contains(el));
-  }).slice(0, 150);
+  });
+  // What is on screen first, then the rest of the page.
+  return [...usable.filter(on).slice(0, 150), ...usable.filter(el => !on(el)).slice(0, 600)];
 }
 """
 

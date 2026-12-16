@@ -87,12 +87,12 @@ Measured on 16 December 2026 with `qwen3.5:4b` on a MacBook with an M1 Pro chip 
 
 | Test | Result | Typical time |
 |---|---|---|
-| 15 new tasks, run once | **11 of 15** | 9 s |
-| 37 tasks that were also used to improve Homewing | 33 of 37 | 8 s |
+| 30 new tasks, run once | **25 of 30** | 11 s |
+| 52 tasks that were also used to improve Homewing | 48 of 52 | 9 s |
 
-The first row is the one to expect. Tasks were looking up facts, reading lists, opening pages, filling in simple fields, YouTube and maps. Results vary a little from run to run. Searches of the open web are mostly left out, because search engines asked the test browser to prove it was human.
+The first row is the one to expect. It was measured in two halves, 12 of 15 and then 13 of 15 after a few last improvements. The second row was measured before those. Tasks were looking up facts, reading lists, opening pages, filling in simple fields, YouTube and maps. Results vary a little from run to run. Searches of the open web are mostly left out, because search engines asked the test browser to prove it was human.
 
-- **Small models make mistakes.** It sometimes picks the wrong item from a list, or misjudges a comparison. Check answers that matter.
+- **Small models make mistakes.** It sometimes picks the wrong item from a list, misjudges a comparison, or answers from memory instead of the page. Check answers that matter.
 - **Robot checks:** Homewing never answers them. It stops and asks you to do it in its window.
 - **Voice:** tested with computer-generated voices fed in as sound, from speech to finished answer, but not yet with a real microphone. It starts about 1.3 seconds after you stop talking, and can mishear names in a noisy room.
 - **Training:** the exported examples are tested for completeness, but nobody has trained a model on them yet.

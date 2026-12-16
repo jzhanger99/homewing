@@ -60,7 +60,7 @@ to_url = instant.to_url
 # Lines a page could use to pass its own words off as the user's or Homewing's. See Mind.prompt.
 _SECTION = re.compile(
     r"(?im)^[\s|>]*(?=(?:earlier )?the user (?:asked|said|wants)|you answered|pages you read|page:|address:|controls:|text:|"
-    r"done so far|your notes|problem:|if (?:the text above|everything the user)|system:|homewing:)")
+    r"done so far|controls the user|your notes|problem:|if (?:the text above|everything the user)|system:|homewing:)")
 _SEND = re.compile(r"\b(send|submit|post|reply|search|find|look up|sign|log|save|book|order|enter key|press|answer|ask|message|"
                    r"comment|publish|register|apply|subscribe|filter|translate|convert|calculate)\b", re.I)  # fmt: skip
 _FILL = re.compile(r"\b(type|fill|put|write|enter)\b", re.I)
@@ -70,6 +70,22 @@ _WORD = re.compile(r"[^\W_]{3,}")
 _CITATION = re.compile(r"\b(ISBN|ISSN|doi|Retrieved|Archived from|ProQuest|JSTOR|OCLC)\b")
 _STOP = set("the and for tell what who which when where how now right find out open with from that this are does was were "
             "look search show give page website site its his her their you your please name".split())  # fmt: skip
+
+
+# What people ask, and the words that pages use for it.
+_SAME = {
+    "people inhabitants populous": "population inhabitants", "high tall taller height higher": "height elevation tall",
+    "big bigger large larger size": "area size", "old older age born birthday": "born founded established released appeared",
+    "long longer length": "length", "cost costs price cheap cheaper expensive": "price", "died death dead": "died death",
+    "newest latest version release": "latest release version", "invented discovered": "invented discovered", "deep deeper": "depth",
+    "heavy heavier weigh": "weight mass", "fast faster": "speed", "wrote author writer": "author written",
+}  # fmt: skip
+
+
+def key_words(request: str) -> set[str]:
+    words = {w.lower() for w in _WORD.findall(request)}
+    more = {w for asked, said in _SAME.items() if words & set(asked.split()) for w in said.split()}
+    return (words | more) - _STOP
 
 
 def relevant(text: str, request: str, budget: int) -> str:
@@ -86,7 +102,7 @@ def relevant(text: str, request: str, budget: int) -> str:
         lines = [line for line in lines if not _CITATION.search(line)]
     if sum(len(x) + 1 for x in lines) <= budget:
         return "\n".join(lines)
-    wanted = {w.lower() for w in _WORD.findall(request)} - _STOP
+    wanted = key_words(request)
     keep, used = set(), 0
 
     def take(i: int, share: float) -> None:
@@ -163,6 +179,14 @@ class Mind:
             out.append("Your notes: " + " | ".join(brain.kept_notes[-6:]))
         if brain.news:
             out.append("Problem: " + " | ".join(brain.news[-4:]))
+        # A control that the request mentions by name is easy to overlook in a long list.
+        asked = " " + " ".join(re.findall(r"[^\W_]+", self.request.lower())) + " "
+        done = " ".join(brain.done_so_far).lower()
+        named = [f'#{n} {quote(i["label"])}' for n, i in table.infos.items()
+                 if len(i["label"]) > 3 and f' {" ".join(re.findall(r"[^\W_]+", i["label"].lower()))} ' in asked
+                 and i["label"].lower() not in done and not i.get("editable")]  # fmt: skip
+        if named:
+            out.append("Controls the user may mean: " + ", ".join(named[:4]))
         if QUESTION.search(self.request):
             out.append('If the text above has the answer, write it now: answer "...". If not, write the next command lines.')
         else:
@@ -236,6 +260,7 @@ class Mind:
             elif m[1] == "type":
                 return line
             elif not label or not (name.rstrip(".… ") in label or label in name):
+                self.browser.wanted |= {w.lower() for w in _WORD.findall(m[3])} - _STOP
                 self.mismatch = f'control {n} is not called {quote(m[3][:60])}. Copy a number and its name from the list'
                 return ""
         return f"press #{n}"
@@ -362,7 +387,7 @@ class Gate(SafetyGate):
             label = f"{el.get('title', '')} {word[1]}"
             if not said & {w.lower()[:5] for w in _WORD.findall(label)} and label not in self._warned:
                 self._warned.add(label)
-                return Verdict("deny", "the user did not ask for this")
+                return Verdict("deny", "the user did not ask for this. To open an item, press the link with the item's own name")
         return await super().finalize(cmd, v)
 
 
@@ -407,6 +432,7 @@ class Agent(Brain):
         if self.provider.mismatch:
             self.feedback.append("rejected: " + self.provider.mismatch)
             self.provider.mismatch = ""
+            await b.observe()  # the control may be elsewhere on the page: list it now that its name is known
         if self.provider.turns and any(n.startswith(("rejected", "Your last reply")) for n in self.feedback):
             self.provider.turns[-1]["clean"] = False  # never teach a reply that could not run
         self.news, self._drop, self._moved, self._ran = list(self.feedback), "", False, False
@@ -504,6 +530,10 @@ class Agent(Brain):
                 self._skip(cmd, None, f'{quote(info["label"][:60])} is already set to {quote(info["value"])}. If that is what the user wants, write done.')
                 return
         returns = cmd.verb == "press" and list(cmd.args["keys"]) == ["return"]
+        if cmd.verb == "open" and self._moved and not self.provider.known:
+            self._drop = "the page changed"
+            self._skip(cmd, None, "The second open was skipped: read this page first, then open the next one.")
+            return
         if returns and b.focus and _FILL.search(self.task) and not _SEND.search(self.task) and not QUESTION.search(self.task):
             self._skip(cmd, None, "press return was skipped: the user asked to fill this in, not to send it. If it is filled in, write done.")
             return
@@ -638,6 +668,7 @@ async def run(request: str, browser: Browser, cfg: dict, model, *, confirm, show
     began = time.monotonic()
     kill = killswitch or KillSwitch()
     browser.killswitch = kill
+    browser.wanted = {w.lower() for w in _WORD.findall(request)} - _STOP
     start = browser.url
     await browser.observe()
     mind = Mind(model, browser, request, list(history))
