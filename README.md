@@ -1,6 +1,6 @@
 # Homewing
 
-**A private voice agent for your browser.** You ask, it opens pages, clicks, types, reads and answers in a browser window of its own. The model, the speech recognition and everything it remembers stay on your computer, and there is nothing to pay.
+**A private voice agent for your browser.** You ask, it opens pages, clicks, types, reads and answers in a browser window of its own. The model, the speech recognition and everything it remembers stay on your computer, and there is nothing to pay. If you prefer, connect your own Claude, GPT, Gemini or other AI account instead.
 
 Homewing is built on the open-source [Freefall](https://github.com/walidboulanouar/freefall) engine. See [credits](#credits).
 
@@ -8,7 +8,7 @@ Homewing is built on the open-source [Freefall](https://github.com/walidboulanou
 
 ## What's different
 
-- **Local by default.** It uses a small model through [Ollama](https://ollama.com). A cloud model is refused unless you turn that on yourself.
+- **Local by default.** It uses a small model through [Ollama](https://ollama.com). A model from a company is used only if you connect it yourself.
 - **Nothing is on until you say so.** Browser control, task memory and saving training data are three separate permissions, and all start off.
 - **It asks before steps that are hard to undo**, such as sending, buying and deleting. If you never asked for such a step, the first attempt is refused outright.
 - **It checks claims.** An answer with a figure that was on none of the pages it read is sent back, or marked as unchecked.
@@ -26,6 +26,26 @@ curl -fsSL https://raw.githubusercontent.com/jzhanger99/homewing/main/install.sh
 A window opens that explains what Homewing does and downloads (about 5 GB). Press **Allow and set up**, and wait until it says that Homewing is ready.
 
 Then press **Control + Space** in any app, and talk or type. Escape stops it. While Homewing is open, a chat bar stays at the top of your screen. Type in it or press its microphone; it folds open to show the conversation, and Escape folds it up. You can drag it elsewhere or turn it off. The Dock icon opens a window with settings. If another app or macOS already uses Control + Space, the shortcut is Control + Shift + Space; the window says which, and lets you pick another.
+
+### Press once, then just talk
+
+Press the microphone (or the shortcut) once, and Homewing keeps listening until you press it again, say "stop listening", or lock the Mac. The first time, it asks whether you want that or just one request.
+
+- Say what you need. It does what was meant for it and ignores other talk. If it misses you, start with "Homewing".
+- Everything it hears is written down and judged on your Mac. No sound is saved or sent, and what was not meant for it is dropped.
+- If you did not say its name, it only looks things up. Each time it wants to press a button or fill something in, it asks for a click. A spoken "yes" never counts.
+- While its browser makes a sound, such as a video, it needs its name, and it asks before it changes anything. "Stop" ends what it is doing.
+- It is always off when the app starts.
+
+On 60 written phrases that were not used to tune it, it acted on all 30 requests, and on 2 of 30 remarks that were not meant for it.
+
+### Use your own AI account
+
+In Homewing's window, press **Connect another…**, choose Anthropic, OpenAI, Google, OpenRouter, DeepSeek or any service with an OpenAI-style address, and paste your API key. Homewing tries it and then shows the models your account has. One press brings you back to the free model on your Mac.
+
+With a connected model, your requests and the text of the page open in Homewing's browser go to that company, which charges you for use. Sound never does. The key is kept in the macOS keychain, not in a file.
+
+### Good to know
 
 The app brings its own browser (Chrome for Testing), so it never opens or reads your normal one. macOS asks once whether it may use the microphone. It needs no other macOS permission.
 
@@ -127,7 +147,8 @@ The first row is the one to expect. The two misses there were a site that asked 
 
 - **Small models make mistakes.** It sometimes picks the wrong item from a list, misjudges a comparison, or answers from memory instead of the page. Check answers that matter.
 - **Robot checks:** Homewing never answers them. It stops and asks you to do it in its window.
-- **Voice:** tested with computer-generated voices fed in as sound, from speech to finished answer, but not yet with a real microphone. It starts about 1.3 seconds after you stop talking, and can mishear names in a noisy room.
+- **Voice:** tested with computer-generated voices fed in as sound, from speech to finished answer, but not yet with a real microphone. It starts about 1.3 seconds after you stop talking, and can mishear names in a noisy room. Hands-free, a television or a call can be taken for a request, and it cannot hear you while it speaks.
+- **Connected AI services** were tested with pretend servers that speak each service's format, not yet with a paid account.
 - **Training:** tried once, as an experiment on a much smaller model. See [Does training work?](#does-training-work)
 - **Only the browser.** It does not control other apps, and its window does not share your normal Chrome's sign-ins.
 - It reads text and controls, so drawings and video are hard for it. `homewing set see_screen on` adds screenshots, which is slower and little tested.

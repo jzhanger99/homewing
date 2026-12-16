@@ -1,6 +1,7 @@
 """What the Mac app runs: the same session as the command line, spoken to in lines of JSON.
 
-In:  {"do": "hello" | "prepare" | "listen" | "handsfree" | "ask" | "answer" | "stop" | "set" | "key" | "connect" | "disconnect" | "quit", ...}
+In:  {"do": "hello" | "prepare" | "listen" | "handsfree" | "ask" | "answer" | "stop" | "set" | "key" | "connect" | "unconnect"
+            | "disconnect" | "quit", ...}
 Out: {"on": "state" | "progress" | "listening" | "handsfree" | "called" | "queued" | "level" | "heard" | "step" | "confirm" | "answer"
             | "connected" | "unconnected" | "error" | "idle", ...}
 It opens no port: only the app that started it can talk to it.
@@ -25,7 +26,7 @@ from array import array
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import agent, cli, connect, ears, settings
+from . import agent, cli, connect, ears, settings, sound
 
 OLLAMA = "https://github.com/ollama/ollama/releases/download/v0.40.22/ollama-darwin.tgz"
 OLLAMA_SHA256 = "52d17a0e4611b998c30aab437361a93503e0a9d0c9dc89e8f7eec21794aaa042"
@@ -75,6 +76,8 @@ class App:
         self.saying = ""  # what it said last
         self.quiet_at = 0.0  # when that voice stopped
         self.called_at = -99.0  # when only the name was said
+        self.stopped_at = -99.0  # when Stop was last pressed
+        self.sound_at = -99.0  # when a page last made a sound
         self.questions = 0
         self.linking: asyncio.Task | None = None
         self.models: list[str] = []  # what the connected account has
@@ -263,6 +266,7 @@ class App:
         self.judge = await self._pick_judge()
         said: asyncio.Queue = asyncio.Queue(maxsize=4)
         hear = asyncio.create_task(ears.hear(chunks, said, deaf=self._talking, level=self._level))
+        watch = asyncio.create_task(self._watch())
         try:
             self.send({"on": "handsfree", "value": True, "name": self.judge is None})
             while True:
@@ -272,13 +276,13 @@ class App:
                     get.cancel()
                     return hear.result()  # the microphone went away: this raises why
                 pcm, rate = get.result()
-                if (text := (await self.stt.transcribe(pcm, rate)).strip()) and not self._said(text):
+                began = time.monotonic() - len(pcm) / 2 / rate
+                if (text := (await self.stt.transcribe(pcm, rate)).strip()) and not self._said(text, began):
                     return
         finally:
-            hear.cancel()
-            for t in self.weighing:
+            for t in (hear, watch, *self.weighing):
                 t.cancel()
-            await asyncio.gather(hear, *self.weighing, return_exceptions=True)
+            await asyncio.gather(hear, watch, *self.weighing, return_exceptions=True)
             self.next.clear()
 
     async def _pick_judge(self) -> str | None:
@@ -292,6 +296,35 @@ class App:
                 return name
         return None
 
+    async def _watch(self) -> None:
+        """Keep track of when Homewing's browser last made a sound: what a page says must not count as the user's words."""
+        while True:
+            if self.session is not None:
+                with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+                    await self._sounds()
+            await asyncio.sleep(0.5)
+
+    async def _sounds(self) -> bool:
+        """Whether macOS could tell."""
+        if (loud := await asyncio.to_thread(sound.playing)) is None:
+            return False
+        if self.voice:
+            loud.discard(self.voice.pid)
+        if loud and await asyncio.to_thread(sound.ours, loud):
+            self.sound_at = time.monotonic()
+        return True
+
+    async def _playing(self, began: float) -> bool:
+        """Whether a page in Homewing's browser made a sound while this was said."""
+        if self.session is None:
+            return False
+        try:
+            if await self._sounds():
+                return self.sound_at > began - 1
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        return await self.session.browser.playing()
+
     def _talking(self) -> bool:
         """Homewing must not take its own voice for a request."""
         if self.voice and self.voice.poll() is None:
@@ -301,12 +334,15 @@ class App:
     def _level(self, v: float) -> None:
         self.send({"on": "level", "v": v})
 
-    def _said(self, text: str) -> bool:
+    def _said(self, text: str, began: float | None = None) -> bool:
         """Act at once on "stop", and weigh the rest. False turns the listening off."""
+        began = time.monotonic() if began is None else began
         called, request = ears.named(text)
         if ears.QUIT.match(request):
             return False
-        if self.job and not self.job.done() and ears.halts(request):
+        if began < self.stopped_at:  # said before Stop was pressed, and only now written out
+            return True
+        if (self.weighing or self.job and not self.job.done()) and ears.halts(request):
             self.halt()
         elif self.reply:  # it waits for a yes or no. A yes takes a click: anyone in the room, or a video, could say it
             if ears.NO.match(request):
@@ -314,15 +350,18 @@ class App:
         elif called and not re.search(r"\w", request):
             self.called_at = time.monotonic()
             self.send({"on": "called"})
-        elif time.monotonic() > self.quiet_at + 10 or not ears.echoes(request, self.saying):
-            t = asyncio.create_task(self._weigh(request, called or time.monotonic() - self.called_at < 6))
+        else:
+            called = called or began - self.called_at < 6
+            if not called and began < self.quiet_at + 2 and ears.echoes(request, self.saying):
+                return True  # the end of its own voice, from the room
+            t = asyncio.create_task(self._weigh(request, called, began))
             self.weighing.add(t)
             t.add_done_callback(self.weighing.discard)
         return True
 
-    async def _weigh(self, request: str, called: bool) -> None:
+    async def _weigh(self, request: str, called: bool, began: float) -> None:
         async with self.one:
-            playing = self.session is not None and await self.session.browser.playing()
+            playing = await self._playing(began)
             if not called:  # without the name, the model on this Mac decides. A playing video always needs the name
                 if playing or self.judge is None or not 1 < len(request.split()) <= 60:
                     return
@@ -378,14 +417,17 @@ class App:
                 raise RuntimeError("Type the name of the model you want to use.")
             await connect.Connected(service, model, key, url).check()
         except Exception as exc:
-            return self.send({"on": "unconnected", "text": str(exc).split("\n")[0][:300] or type(exc).__name__})
+            return self.send({"on": "unconnected", "text": str(exc).split("\n")[0][:300] or type(exc).__name__, "try": said.get("try")})
         connect.KEYS[service], self.models = key, have
         self._use(f"{service}:{model}", remote=not connect.is_here(url), url=url if service == "openai-compatible" else "")
-        self.send({"on": "connected", "service": service})
+        self.send({"on": "connected", "service": service, "try": said.get("try")})
 
     def _use(self, model: str, remote: bool, url: str = "") -> None:
-        settings.save({**settings.load(), "model": model, "allow_remote": remote, "model_url": url})
+        old = settings.load()
+        settings.save({**old, "model": model, "allow_remote": remote, "model_url": url})
         if self.session:
+            if remote and (old["model"].partition(":")[0], old["model_url"]) != (model.partition(":")[0], url):
+                self.session.history.clear()  # what was asked before was not meant for this company
             self.session.cfg.update(self._cfg())
             self.session.model = agent.get_model(self.session.cfg)
         self.send(self.state())
@@ -421,6 +463,8 @@ class App:
 
     def halt(self) -> None:
         self.next.clear()
+        for t in self.weighing:
+            t.cancel()
         self.hush()
         if self.reply and not self.reply.done():
             self.reply.set_result(False)
@@ -430,12 +474,16 @@ class App:
             self.job.cancel()
 
     async def _run(self, job) -> None:
-        try:
-            await job
-        except asyncio.CancelledError:
-            pass
-        except Exception as exc:
-            self.send({"on": "error", "text": str(exc).split("\n")[0][:300] or type(exc).__name__})
+        while True:
+            try:
+                await job
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                self.send({"on": "error", "text": str(exc).split("\n")[0][:300] or type(exc).__name__})
+            if not self.next:
+                break
+            job = self._work()  # said in the meantime
         self.send({"on": "idle"})
 
     async def handle(self, said: dict) -> bool:
@@ -448,6 +496,7 @@ class App:
                 await self.start_ollama()
             self.send(self.state())
         elif do == "stop":
+            self.stopped_at = time.monotonic()
             self.halt()
         elif do == "handsfree":
             on = self.ears is not None and not self.ears.done()
@@ -457,10 +506,12 @@ class App:
                 self.ears.cancel()
         elif do == "key" and said.get("service") == settings.load()["model"].partition(":")[0]:
             self.linking = asyncio.create_task(self._keyed(said["service"], str(said.get("key") or "")))
-        elif do == "connect" and (self.linking is None or self.linking.done()):
-            self.linking = asyncio.create_task(self.link(said))
-        elif do == "disconnect":
-            if self.job is None or self.job.done():
+        elif do in ("connect", "unconnect", "disconnect"):
+            if self.linking:  # it changes nothing until its last step, so this leaves nothing half done
+                self.linking.cancel()
+            if do == "connect":
+                self.linking = asyncio.create_task(self.link(said))
+            elif do == "disconnect" and (self.job is None or self.job.done()):
                 await self.unlink()
         elif do == "answer" and self.reply and not self.reply.done() and said.get("id", self.questions) == self.questions:
             self.reply.set_result(said.get("yes") is True)

@@ -17,7 +17,7 @@ from pathlib import Path
 
 from freefall.safety.killswitch import KillSwitch
 
-from . import __version__, agent, learn, rules, settings
+from . import __version__, agent, connect, learn, rules, settings
 
 ON, OFF = {"on", "yes", "true", "1"}, {"off", "no", "false", "0"}
 HELP = "Type a request, or: talk, good, bad, stop (Ctrl+C while it works), quit"
@@ -93,10 +93,10 @@ class Session:
         self.quit = asyncio.current_task().cancel  # Ctrl+C between tasks ends Homewing, and closes its window
         with contextlib.suppress(NotImplementedError):  # Windows
             asyncio.get_running_loop().add_signal_handler(signal.SIGINT, self.quit)
-        self.model = agent.get_model(self.cfg)
         ok, note = model_state(self.cfg)
         if not ok:
             raise RuntimeError(note)
+        self.model = agent.get_model(self.cfg)
         self.browser = agent.new_browser(self.cfg)
         await self.browser.start()
         return self
@@ -219,7 +219,11 @@ def ollama_models() -> list[str] | None:
 
 
 def model_state(cfg: dict) -> tuple[bool, str]:
+    from freefall.config import Config
+
     vendor, _, name = cfg["model"].partition(":")
+    if vendor in connect.SERVICES and vendor != "openai-compatible" and not connect.key_for(vendor):
+        return False, f"No key for {connect.SERVICES[vendor].name}. In Terminal, set {Config().key_envs[vendor][0]}"
     if vendor != "ollama" or os.environ.get("FREEFALL_OLLAMA_BASE_URL"):
         return True, "not checked"
     models = ollama_models()

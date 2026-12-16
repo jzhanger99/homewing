@@ -80,24 +80,12 @@ def _headers(service: str, key: str) -> dict[str, str]:
 
 
 def _client(url: str) -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=httpx.Timeout(60, connect=10), trust_env=not is_here(url))
+    return httpx.AsyncClient(timeout=httpx.Timeout(120, connect=10), trust_env=not is_here(url))
 
 
 def _problem(service: str, model: str, status: int, body: str, key: str, wait: str = "") -> ModelError:
     """What an error reply means for the user. The services use different codes for the same thing."""
     name, low = SERVICES[service].name, body.lower()
-    if status == 402 or re.search(r"credit.?balance|insufficient.?(quota|balance|credit|fund)|spend_limit|billing_error", low):
-        return ModelError("credit", f"Your {name} account has no credit left, or has reached its limit. You can add credit on their website.")
-    if status == 401 or re.search(r"api_key_invalid|api key not valid|invalid.{0,9}api.?key", low):
-        return ModelError("key", f"{name} did not accept this key. Check that you copied all of it.")
-    if status == 403:
-        return ModelError("key", f"{name} does not allow this key to do that. Check the key's permissions on their website.")
-    if status == 404:
-        return ModelError("model", f"{name} has no model called {model} for this key." if model else f"{name} was not found at that address.")
-    if status == 429 or status >= 500:
-        seconds = min(float(wait), 8) if re.fullmatch(r"\d+(\.\d+)?", wait) else 1.5
-        what = "is getting too many requests from you" if status == 429 else "has a problem right now"
-        return ModelError("busy", f"{name} {what}. Try again in a minute.", seconds)
     try:
         said = json.loads(body)
         said = said[0] if isinstance(said, list) else said
@@ -106,11 +94,27 @@ def _problem(service: str, model: str, status: int, body: str, key: str, wait: s
     except (ValueError, AttributeError, IndexError):
         body = re.sub(r"<[^>]+>", " ", body)
     said = redact_provider_text(" ".join((body.replace(key, "…") if key else body).split()))[:200]
+    limit = r"credit.?balance|insufficient.?(quota|balance|credit|fund)|spend_limit|billing_error|usage limits"
+    if status == 402 or re.search(limit + (r"|limit_source|key limit|budget" if status == 403 else ""), low):
+        return ModelError("credit", f"Your {name} account has no credit left, or has reached its limit. You can add credit on their website.")
+    if status == 401 or re.search(r"api_key_invalid|api key not valid|invalid.{0,9}api.?key", low):
+        return ModelError("key", f"{name} did not accept this key. Check that you copied all of it.")
+    if status == 403:
+        return ModelError("key", f"{name} does not allow this: {said or 'check what the key may do on their website'}")
+    if status == 404 and re.search(r"no endpoints|data policy", low):
+        return ModelError("model", f"{name} cannot use {model} with your account's settings: {said}")
+    if status == 404:
+        return ModelError("model", f"{name} has no model called {model} for this key." if model else f"{name} was not found at that address.")
+    if status in (408, 429) or status >= 500:
+        seconds = min(float(wait), 8) if re.fullmatch(r"\d+(\.\d+)?", wait) else 1.5
+        what = "is getting too many requests from you" if status == 429 else "has a problem right now"
+        return ModelError("busy", f"{name} {what}. Try again in a minute.", seconds)
     return ModelError("other", f"{name} did not accept the request: {said or status}")
 
 
-def _unreachable(service: str) -> ModelError:
-    return ModelError("busy", f"{SERVICES[service].name} could not be reached. Check your internet connection.", 1)
+def _unreachable(service: str, url: str) -> ModelError:
+    why = "Is it running?" if is_here(url) else "Check your internet connection."
+    return ModelError("busy", f"{SERVICES[service].name} could not be reached. {why}", 1)
 
 
 # ------------------------------------------------------------- what an account has
@@ -126,7 +130,7 @@ async def models(service: str, key: str, url: str = "") -> list[str]:
                     raise _problem(service, "", r.status_code, r.text, key)
             r = await c.get(base + path, headers=_headers(service, key))
         except httpx.HTTPError as exc:
-            raise _unreachable(service) from exc
+            raise _unreachable(service, base) from exc
     if r.status_code in (404, 405) and service == "openai-compatible":
         return []  # not every server has a list
     if r.status_code >= 400:
@@ -142,13 +146,16 @@ async def models(service: str, key: str, url: str = "") -> list[str]:
     if service == "openai":
         ids = [i for i in ids if re.match(r"gpt-|o\d|chatgpt-", i)]
     if service != "openai-compatible":
-        other = r"embed|image|audio|tts|realtime|transcri|live|moderation|instruct|whisper|robotics|-search|computer-use|guard"
+        other = r":batch|banana|lyria|voxtral|embed|image|audio|tts|realtime|transcri|live|moderation|instruct|whisper|robotics|-search|computer-use|guard"
         ids = [i for i in ids if i and not re.search(other, i, re.I)]
     first = [p for p in SERVICES[service].picks if p in ids]
     rest = [i for i in ids if i not in first]
-    if service == "openrouter":  # hundreds. The app has a field for the others
-        rest = [i for i in rest if i.split("/")[0] in ("anthropic", "openai", "google", "deepseek", "qwen", "mistralai", "meta-llama")]
-    return first + sorted(rest)[:60]
+    if service == "openrouter":  # hundreds, so the newest of the best-known companies
+        made = {m.get("id"): m.get("created") or 0 for m in rows}
+        rest.sort(key=lambda i: -made[i])
+        rest = [i for company in ("anthropic", "openai", "google", "deepseek", "qwen", "mistralai", "meta-llama")
+                for i in [i for i in rest if i.startswith(company + "/")][:10]]  # fmt: skip
+    return first + sorted(rest)[:80]
 
 
 # ------------------------------------------------------------------- the model
@@ -181,7 +188,7 @@ class Connected:
             return [{"reasoning": {"enabled": False}}, {"reasoning": {"effort": "low"}}, {}]
         if self.service == "deepseek":
             return [{"thinking": {"type": "disabled"}}, {}]
-        return [{"max_tokens": ROOM}, {"max_completion_tokens": ROOM}, {}]
+        return [{"max_tokens": ROOM, "reasoning_effort": "none"}, {"max_tokens": ROOM}, {"max_completion_tokens": ROOM}, {}]
 
     def _request(self, messages, images, way: dict) -> tuple[str, dict]:
         system = "\n\n".join(m.content for m in messages if m.role == "system")
@@ -236,24 +243,31 @@ class Connected:
             return text, "" if not why else {"STOP": "end", "MAX_TOKENS": "cut"}.get(why, "declined")
         one = (ev.get("choices") or [{}])[0]
         why = one.get("finish_reason")
-        return (one.get("delta") or {}).get("content") or "", "" if not why else {"length": "cut", "content_filter": "declined"}.get(why, "end")
+        text = (one.get("delta") or {}).get("content") or ""
+        if isinstance(text, list):  # Mistral, while it thinks and for the first words after that
+            text = "".join(c.get("text") or "" for c in text if c.get("type") == "text")
+        ends = {"length": "cut", "model_length": "cut", "content_filter": "declined",
+                "insufficient_system_resource": "lost", "aborted": "lost", "error": "lost"}  # fmt: skip
+        return text, ends.get(why, "end") if why else ""
 
     async def stream(self, messages, *, images=(), tools=(), max_tokens=0):
-        self.timing, again = StreamTiming(), True
+        self.timing, again, way = StreamTiming(), True, 0
         while True:
             begun = False
             try:
-                async for text in self._once(messages, images, self._ways[0]):
+                async for text in self._once(messages, images, self._ways[way]):
                     begun = True
                     self.timing.mark_token()
                     yield text
                 self.timing.mark_done()
+                self._ways = self._ways[way:]  # only what worked is remembered: the refusal may have been about the page
                 return
             except ModelError as exc:
-                if begun:
-                    raise
-                if exc.kind == "other" and len(self._ways) > 1:
-                    self._ways.pop(0)
+                if begun:  # lines are acted on as they come
+                    raise ModelError("cut", f"The answer from {SERVICES[self.service].name} broke off. "
+                                     "Some steps may already be done, so check the page before you try again.") from exc  # fmt: skip
+                if exc.kind == "other" and way + 1 < len(self._ways):
+                    way += 1
                 elif exc.kind == "busy" and again:
                     again = False
                     await asyncio.sleep(exc.wait)
@@ -284,27 +298,29 @@ class Connected:
                     wrong = ev.get("error") or (ev.get("response") or {}).get("error") or (ev if ev.get("type") == "error" else None)
                     if wrong:
                         code = wrong.get("code") if isinstance(wrong, dict) else 0
-                        busy = re.search(r"overloaded|server_error|rate_limit|unavailable", json.dumps(wrong))
+                        busy = re.search(r"overloaded|server_error|api_error|rate_limit|unavailable", json.dumps(wrong))
                         raise _problem(self.service, self.model, code if isinstance(code, int) else 503 if busy else 400,
                                        json.dumps({"error": wrong}), self._key)  # fmt: skip
                     text, why = self._read(ev)
                     end = why or end
                     if text:
                         yield text
-                    if why in ("cut", "declined"):
+                    if why in ("cut", "declined", "lost"):
                         break
+        except httpx.ReadTimeout as exc:  # not asked again, because it may charge for both
+            raise ModelError("cut", f"{name} took too long to answer.") from exc
         except httpx.HTTPError as exc:
-            raise _unreachable(self.service) from exc
+            raise _unreachable(self.service, self.url) from exc
         if end == "cut":
             raise ModelError("cut", f"{name}'s answer was too long, so Homewing did not use it.")
         if end == "declined":
             raise ModelError("cut", f"{name}'s model declined to do this.")
-        if not end:
+        if end in ("", "lost"):
             raise ModelError("busy", f"The connection to {name} was lost. Try again.", 1)
 
     async def check(self) -> None:
         """One tiny request: only this shows that the account has credit and the model works."""
         from freefall.providers.base import Message
 
-        async for _ in self.stream([Message("user", "Reply with the word ok.")]):
-            pass
+        if not "".join([t async for t in self.stream([Message("user", "Reply with the word ok.")])]).strip():
+            raise ModelError("other", f"The model {self.model} gave no answer. Choose another one.")

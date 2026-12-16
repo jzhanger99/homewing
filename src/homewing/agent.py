@@ -881,7 +881,6 @@ async def run(request: str, browser: Browser, cfg: dict, model, *, confirm, show
     async def ask(cmd, verdict) -> bool:
         ok = await confirm(describe(cmd, browser), verdict.reason)
         brain.declined = not ok
-        gate.sure = gate.sure or ok
         return ok
 
     async def answer(message: str) -> bool:

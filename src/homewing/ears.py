@@ -11,14 +11,18 @@ import contextlib
 import json
 import math
 import re
+import threading
 import urllib.request
 from array import array
 from collections import deque
 from collections.abc import Callable
 
 # The name, as speech recognition writes it: "Hongwing" and "Homwing" are more common than the right spelling.
-_NAME = r"(?:home?|hong?|hum)[\s-]?w[ie]ng?(?![\w'’])"
-_FIRST = re.compile(rf"^\W*(?:(?:hey|hi|hello|ok|okay|so|and|um|uh)\W+)*{_NAME}(?!\W+(?:is|was|has|had|does|did|can'?t|will)\b)\W*", re.I)
+_NAME = r"(?:(?:home?|hong|hum)[\s-]?wing|homewin)(?![\w'’])"
+# "Homewing opened the wrong page" talks about it. "Homewing, opened tabs please" does not.
+_ABOUT = (r"(?!\s+(?:is|was|has|had|does|did|can'?t|will|would|just|never|always|keeps?|really|also|seems|looks|says|said|went|got|"
+          r"made|needs|works|thinks|for|and|\w{3,}ed|\w+n['’]t)\b)")
+_FIRST = re.compile(rf"^\W*(?:(?:hey|hi|hello|ok|okay|so|and|um|uh)\W+)*{_NAME}{_ABOUT}\W*", re.I)
 _LAST = re.compile(rf"\s*[,.!?]\s*(?:hey\s+|ok(?:ay)?\s+)?{_NAME}\W*$", re.I)
 QUIT = re.compile(r"^(?:(?:please|okay|ok)\W+)*(?:stop listening|don'?t listen(?: any ?more)?|(?:microphone|mic) off|turn (?:off )?(?:the |your )?(?:microphone|mic)(?: off)?|go to sleep)(?:\W+(?:now|please|thanks?|thank you))*\W*$", re.I)
 _HALT = re.compile(r"\b(?:stop|cancel|never ?mind|abort|wait|hold on|hang on)\b", re.I)
@@ -74,7 +78,7 @@ def halts(text: str) -> bool:
 def echoes(text: str, answer: str) -> bool:
     """Whether this is Homewing's own spoken answer coming back through the microphone."""
     words = re.findall(r"[^\W_]+", text.lower())
-    return len(words) > 2 and sum(w in set(re.findall(r"[^\W_]+", answer.lower())) for w in words) > 0.8 * len(words)
+    return len(words) > 1 and sum(w in set(re.findall(r"[^\W_]+", answer.lower())) for w in words) > 0.8 * len(words)
 
 
 def judge(text: str, model: str, before: str = "") -> bool | None:
@@ -108,10 +112,19 @@ async def microphone(rate: int = 16000):
             with contextlib.suppress(RuntimeError):  # the program is ending
                 loop.call_soon_threadsafe(put, bytes(data))
 
-        stream = None
+        stream, turns = None, threading.Lock()  # so that it is never closed while it is still starting
+
+        def start(stream=None, turns=turns) -> None:
+            with turns:
+                stream.start()
+
+        def close(stream=None, turns=turns) -> None:
+            with turns:
+                stream.close()
+
         try:
             stream = sd.RawInputStream(samplerate=rate, channels=1, dtype="int16", blocksize=rate * 30 // 1000, callback=take)
-            await asyncio.to_thread(stream.start)
+            await asyncio.to_thread(start, stream)
             while True:
                 await asyncio.wait_for(more.wait(), 3)
                 more.clear()
@@ -126,7 +139,7 @@ async def microphone(rate: int = 16000):
         finally:
             if stream is not None:  # first of all the microphone goes off, whatever else is happening
                 with contextlib.suppress(Exception):
-                    await asyncio.wait_for(asyncio.shield(asyncio.to_thread(stream.close)), 3)
+                    await asyncio.wait_for(asyncio.shield(asyncio.to_thread(close, stream)), 3)
         yield b"", rate
         await asyncio.sleep(failed)
         with contextlib.suppress(Exception):  # so that it finds the microphones that are there now
@@ -145,7 +158,7 @@ async def hear(chunks, said: asyncio.Queue, deaf: Callable[[], bool], level: Cal
     async with contextlib.aclosing(chunks if chunks is not None else microphone()) as sound:
         async for pcm, rate in sound:
             if not pcm or deaf():
-                vad = None  # what was half heard goes too
+                vad, cut = None, False  # what was half heard goes too
                 continue
             vad = vad or EnergyVAD(rate=rate, hangover_ms=900, noise_escape_ms=1500, margin_db=10)
             n += 1
