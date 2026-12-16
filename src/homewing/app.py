@@ -1,7 +1,8 @@
 """What the Mac app runs: the same session as the command line, spoken to in lines of JSON.
 
-In:  {"do": "hello" | "prepare" | "listen" | "ask" | "answer" | "stop" | "set" | "quit", ...}
-Out: {"on": "state" | "progress" | "listening" | "level" | "heard" | "step" | "confirm" | "answer" | "error" | "idle", ...}
+In:  {"do": "hello" | "prepare" | "listen" | "handsfree" | "ask" | "answer" | "stop" | "set" | "key" | "connect" | "disconnect" | "quit", ...}
+Out: {"on": "state" | "progress" | "listening" | "handsfree" | "called" | "queued" | "level" | "heard" | "step" | "confirm" | "answer"
+            | "connected" | "unconnected" | "error" | "idle", ...}
 It opens no port: only the app that started it can talk to it.
 """
 
@@ -18,11 +19,13 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 import urllib.request
 from array import array
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from . import cli, settings
+from . import agent, cli, connect, ears, settings
 
 OLLAMA = "https://github.com/ollama/ollama/releases/download/v0.40.22/ollama-darwin.tgz"
 OLLAMA_SHA256 = "52d17a0e4611b998c30aab437361a93503e0a9d0c9dc89e8f7eec21794aaa042"
@@ -63,6 +66,18 @@ class App:
         self.job: asyncio.Task | None = None
         self.reply: asyncio.Future | None = None
         self.stt = None
+        self.ears: asyncio.Task | None = None  # hands-free listening, while it is on
+        self.next: list[tuple[float, str, bool]] = []  # heard: when, what, and whether Homewing was called by name
+        self.weighing: set[asyncio.Task] = set()  # deciding whether something was a request
+        self.one = asyncio.Lock()  # one at a time, in the order they were said
+        self.judge: str | None = None  # the model on this Mac that decides. Without one, the name is needed
+        self.voice: subprocess.Popen | None = None  # says the answer aloud
+        self.saying = ""  # what it said last
+        self.quiet_at = 0.0  # when that voice stopped
+        self.called_at = -99.0  # when only the name was said
+        self.questions = 0
+        self.linking: asyncio.Task | None = None
+        self.models: list[str] = []  # what the connected account has
         self.shown: dict = {}  # the last progress that was sent
         self.ollama: subprocess.Popen | None = None
 
@@ -72,23 +87,31 @@ class App:
 
         cfg = settings.load()
         missing = []
-        if not cli.model_state(cfg)[0]:
+        service, _, model = cfg["model"].partition(":")
+        keyed = service not in connect.SERVICES or bool(connect.key_for(service))
+        if not keyed and service != "openai-compatible":
+            missing.append("key")
+        elif not cli.model_state(cfg)[0]:
             missing.append("model")
         if is_local(cfg["stt"]) and problem(cfg["stt"]):
             missing.append("speech")
         if CHANNEL == "chromium" and not has_browser():
             missing.append("browser")
-        return {"on": "state", "missing": missing, **{k: cfg[k] for k in sorted(SWITCHES)}}
+        return {"on": "state", "missing": missing, "service": service, "model": model, "keyed": keyed, "models": self.models, **{k: cfg[k] for k in sorted(SWITCHES)}}
+
+    @staticmethod
+    def _cfg() -> dict:
+        return {**settings.load(), "channel": CHANNEL}
+
+    @staticmethod
+    def _away() -> bool:
+        return settings.load()["model"].partition(":")[0] in connect.SERVICES
 
     async def start_ollama(self) -> bool:
         """Use the Ollama that is running, else one that is installed, else our own copy."""
         if await asyncio.to_thread(cli.ollama_models) is not None:
             return True
-        own = settings.home() / "ollama" / "ollama"
-        found = shutil.which("ollama") or next(
-            (str(p) for p in (Path("/opt/homebrew/bin/ollama"), Path("/usr/local/bin/ollama"),
-                              Path("/Applications/Ollama.app/Contents/Resources/ollama"), own) if p.exists()), "")  # fmt: skip
-        if not found:
+        if not (found := self._has_ollama()):
             return False
         if self.ollama is None or self.ollama.poll() is not None:
             self.ollama = subprocess.Popen([found, "serve"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -98,6 +121,13 @@ class App:
                 return True
             await asyncio.sleep(0.5)
         return False
+
+    @staticmethod
+    def _has_ollama() -> str:
+        own = settings.home() / "ollama" / "ollama"
+        return shutil.which("ollama") or next(
+            (str(p) for p in (Path("/opt/homebrew/bin/ollama"), Path("/usr/local/bin/ollama"),
+                              Path("/Applications/Ollama.app/Contents/Resources/ollama"), own) if p.exists()), "")  # fmt: skip
 
     # ----------------------------------------------------------- first run
     def _progress(self, what: str, done: float = 0, total: float = 0) -> None:
@@ -134,20 +164,24 @@ class App:
                 if (said.get("total") or 0) > 50e6:  # the small parts would make the bar jump
                     self._progress("Getting the model", said.get("completed") or 0, said["total"])
 
-    async def prepare(self) -> None:
-        """Get whatever is missing. Safe to run again after a failure: what is there is kept."""
+    async def prepare(self, away: bool = False) -> None:
+        """Get whatever is missing. Safe to run again after a failure: what is there is kept.
+
+        `away`: the user wants a model from a service, so the one for this Mac, most of the download, is left out."""
         from freefall.audio import local_speech
 
         cfg = settings.load()
         free = shutil.disk_usage(settings.home()).free
-        if "model" in self.state()["missing"] and free < 8e9:
-            raise RuntimeError("There is not enough free space on this Mac. Homewing needs about 8 GB.")
-        if not await self.start_ollama():
+        away = away or self._away()
+        need = 3 if away else 8
+        if {"model", "browser"} & set(self.state()["missing"]) and free < need * 1e9:
+            raise RuntimeError(f"There is not enough free space on this Mac. Homewing needs about {need} GB.")
+        if not away and not await self.start_ollama():
             await asyncio.to_thread(self._get_ollama)
             if not await self.start_ollama():
                 raise RuntimeError("Ollama, which runs the model, did not start.")
         missing = self.state()["missing"]
-        if "model" in missing:
+        if "model" in missing and not away:
             await asyncio.to_thread(self._get_model, cfg["model"].partition(":")[2])
         if "speech" in missing:
             self._progress("Getting speech recognition")
@@ -167,11 +201,11 @@ class App:
     # ------------------------------------------------------------- working
     async def _open(self) -> cli.Session:
         if self.session is None:
-            if not await self.start_ollama():
+            if not self._away() and not await self.start_ollama():
                 raise RuntimeError("Ollama, which runs the model, is not installed. Open Homewing's setup.")
             if CHANNEL == "chromium":
                 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers())
-            s = cli.Session({**settings.load(), "channel": CHANNEL}, quiet=True)
+            s = cli.Session(self._cfg(), quiet=True)
             s.confirm, s.tell = self._confirm, lambda step: self.send({"on": "step", "text": plain(step)})
             await s.__aenter__()
             self.session = s
@@ -179,9 +213,13 @@ class App:
 
     async def _confirm(self, what: str, why: str) -> bool:
         self.reply = asyncio.get_running_loop().create_future()
-        self.send({"on": "confirm", "what": what, "why": why})
+        self.questions += 1
+        self.send({"on": "confirm", "what": what, "why": why, "id": self.questions})
         try:
-            return await self.reply
+            # Nobody may be there: a question raised by something overheard must not wait for a careless click later.
+            return await asyncio.wait_for(self.reply, 90 if self.ears and not self.ears.done() else None)
+        except asyncio.TimeoutError:
+            return False
         finally:
             self.reply = None
 
@@ -197,7 +235,9 @@ class App:
         from freefall.config import Config
 
         cfg = settings.load()
-        if self.stt is None and is_local(cfg["stt"]):  # kept, because loading it takes a moment. cli.listen refuses remote ones
+        if not is_local(cfg["stt"]):  # connecting a model sends text to it, never sound
+            raise PermissionError("The app works only with speech recognition on this Mac.")
+        if self.stt is None:  # kept, because loading it takes a moment
             self.stt = make_stt(cfg["stt"], Config())
         self.send({"on": "listening"})
         text = await cli.listen(cfg, chunks=self._levels(chunks or mic_chunks()), stt=self.stt)
@@ -205,15 +245,183 @@ class App:
         if text:
             await self.ask(text)
 
-    async def ask(self, text: str) -> None:
+    # ---------------------------------------------------------- hands-free
+    async def hands_free(self, chunks=None) -> None:
+        """Listen until told to stop, and do what was meant for Homewing. The rest is dropped: not shown, kept or sent."""
+        from freefall.audio import make_stt
+        from freefall.audio.local_speech import is_local, problem
+        from freefall.config import Config
+
+        cfg = settings.load()
+        if not is_local(cfg["stt"]):
+            raise PermissionError("Hands-free listening works only with speech recognition on this Mac.")
+        if why := problem(cfg["stt"]):
+            raise RuntimeError(why)
+        if self.stt is None:
+            self.stt = make_stt(cfg["stt"], Config())
+        await self.stt.warm()  # loading it blocks everything for a second, so not in the middle of a task
+        self.judge = await self._pick_judge()
+        said: asyncio.Queue = asyncio.Queue(maxsize=4)
+        hear = asyncio.create_task(ears.hear(chunks, said, deaf=self._talking, level=self._level))
+        try:
+            self.send({"on": "handsfree", "value": True, "name": self.judge is None})
+            while True:
+                get = asyncio.create_task(said.get())
+                await asyncio.wait({get, hear}, return_when=asyncio.FIRST_COMPLETED)
+                if not get.done():
+                    get.cancel()
+                    return hear.result()  # the microphone went away: this raises why
+                pcm, rate = get.result()
+                if (text := (await self.stt.transcribe(pcm, rate)).strip()) and not self._said(text):
+                    return
+        finally:
+            hear.cancel()
+            for t in self.weighing:
+                t.cancel()
+            await asyncio.gather(hear, *self.weighing, return_exceptions=True)
+            self.next.clear()
+
+    async def _pick_judge(self) -> str | None:
+        """Always a model that runs on this Mac: what is said in the room goes nowhere before it is known to be a request."""
+        if not (cli.ollama_models() or (self._has_ollama() and await self.start_ollama())):
+            return None
+        have = await asyncio.to_thread(cli.ollama_models) or []
+        for spec in (settings.load()["model"], settings.DEFAULTS["model"]):
+            vendor, _, name = spec.partition(":")
+            if vendor == "ollama" and name in have and not await asyncio.to_thread(agent._runs_elsewhere, "http://127.0.0.1:11434", name):
+                return name
+        return None
+
+    def _talking(self) -> bool:
+        """Homewing must not take its own voice for a request."""
+        if self.voice and self.voice.poll() is None:
+            self.quiet_at = time.monotonic() + 0.5  # the room goes on sounding for a moment
+        return time.monotonic() < self.quiet_at
+
+    def _level(self, v: float) -> None:
+        self.send({"on": "level", "v": v})
+
+    def _said(self, text: str) -> bool:
+        """Act at once on "stop", and weigh the rest. False turns the listening off."""
+        called, request = ears.named(text)
+        if ears.QUIT.match(request):
+            return False
+        if self.job and not self.job.done() and ears.halts(request):
+            self.halt()
+        elif self.reply:  # it waits for a yes or no. A yes takes a click: anyone in the room, or a video, could say it
+            if ears.NO.match(request):
+                self.halt()
+        elif called and not re.search(r"\w", request):
+            self.called_at = time.monotonic()
+            self.send({"on": "called"})
+        elif time.monotonic() > self.quiet_at + 10 or not ears.echoes(request, self.saying):
+            t = asyncio.create_task(self._weigh(request, called or time.monotonic() - self.called_at < 6))
+            self.weighing.add(t)
+            t.add_done_callback(self.weighing.discard)
+        return True
+
+    async def _weigh(self, request: str, called: bool) -> None:
+        async with self.one:
+            playing = self.session is not None and await self.session.browser.playing()
+            if not called:  # without the name, the model on this Mac decides. A playing video always needs the name
+                if playing or self.judge is None or not 1 < len(request.split()) <= 60:
+                    return
+                before = self.session.history[-1][0] if self.session and self.session.history else ""
+                if await asyncio.to_thread(ears.judge, request, self.judge, before) is not True:
+                    return
+            if self.reply:
+                return
+            self.called_at = -99.0
+            self.next = [*self.next, (time.monotonic(), request, called and not playing)][-3:]
+            if self.job is None or self.job.done():
+                self.job = asyncio.create_task(self._run(self._work()))
+            else:
+                self.send({"on": "queued", "text": request})
+
+    async def _work(self) -> None:
+        while self.next:
+            said_at, request, called = self.next.pop(0)
+            if time.monotonic() - said_at < 120:  # later than that, the moment has passed
+                self.send({"on": "heard", "text": request})
+                await self.ask(request, sure=called)
+
+    async def _ears(self) -> None:
+        why = ""
+        try:
+            await self.hands_free()
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            why = str(exc).split("\n")[0][:300] or type(exc).__name__
+        self.send({"on": "handsfree", "value": False, "why": why})
+
+    # ------------------------------------------------- a model from a service
+    async def link(self, said: dict) -> None:
+        """Connect the user's account with an AI service, after trying it."""
+        try:
+            if self.job and not self.job.done():
+                raise RuntimeError("Homewing is still busy with a request. Try again when it has finished.")
+            service, model, cfg = str(said.get("service")), str(said.get("model") or "").strip(), settings.load()
+            if service not in connect.SERVICES:
+                raise RuntimeError("Homewing does not know that service.")
+            same = service == cfg["model"].partition(":")[0]
+            url = connect.address(service, str(said.get("url") or (cfg["model_url"] if same else "")))
+            if service == "openai-compatible" and (urlsplit(url).hostname or "").endswith("api.openai.com"):
+                service = "openai"
+            key = str(said.get("key") or (connect.key_for(service) if same else "")).strip()
+            if key and not re.fullmatch(r"[!-~]+", key):
+                raise RuntimeError("That does not look like a key. Copy only the key itself.")
+            if not key and service != "openai-compatible":
+                raise RuntimeError("Paste your key first.")
+            have = await connect.models(service, key, url)
+            if not (model := model or next(iter(have), "")):
+                raise RuntimeError("Type the name of the model you want to use.")
+            await connect.Connected(service, model, key, url).check()
+        except Exception as exc:
+            return self.send({"on": "unconnected", "text": str(exc).split("\n")[0][:300] or type(exc).__name__})
+        connect.KEYS[service], self.models = key, have
+        self._use(f"{service}:{model}", remote=not connect.is_here(url), url=url if service == "openai-compatible" else "")
+        self.send({"on": "connected", "service": service})
+
+    def _use(self, model: str, remote: bool, url: str = "") -> None:
+        settings.save({**settings.load(), "model": model, "allow_remote": remote, "model_url": url})
+        if self.session:
+            self.session.cfg.update(self._cfg())
+            self.session.model = agent.get_model(self.session.cfg)
+        self.send(self.state())
+
+    async def _keyed(self, service: str, key: str) -> None:
+        """The app hands over a key that the user gave before. What the account has is fetched for the menu."""
+        connect.KEYS[service] = key
+        self.send(self.state())
+        with contextlib.suppress(Exception):
+            self.models = await connect.models(service, key, settings.load()["model_url"])
+            self.send(self.state())
+
+    async def unlink(self) -> None:
+        connect.KEYS.clear()
+        self.models = []
+        if self._has_ollama():
+            await self.start_ollama()
+        self._use(settings.DEFAULTS["model"], remote=False)
+
+    async def ask(self, text: str, sure: bool = True) -> None:
+        self.hush()
         self.send({"on": "step", "text": "Thinking"})
         s = await self._open()
-        out = await s.ask(text)
+        out = await s.ask(text, sure)
         said = cli.report(out)
         self.send({"on": "answer", "text": said, "ok": out.status in ("done", "asked")})
-        cli.speak(said, s.cfg)
+        self.saying = ears.nameless(said)
+        self.voice = cli.speak(self.saying, s.cfg)
+
+    def hush(self) -> None:
+        if self.voice and self.voice.poll() is None:
+            self.voice.terminate()
 
     def halt(self) -> None:
+        self.next.clear()
+        self.hush()
         if self.reply and not self.reply.done():
             self.reply.set_result(False)
         if self.session and self.session.stop:
@@ -236,25 +444,44 @@ class App:
         if do == "quit":
             return False
         if do == "hello":
-            await self.start_ollama()
+            if not self._away():
+                await self.start_ollama()
             self.send(self.state())
         elif do == "stop":
             self.halt()
-        elif do == "answer" and self.reply and not self.reply.done():
+        elif do == "handsfree":
+            on = self.ears is not None and not self.ears.done()
+            if said.get("value") is True and not on:
+                self.ears = asyncio.create_task(self._ears())
+            elif said.get("value") is not True and on:
+                self.ears.cancel()
+        elif do == "key" and said.get("service") == settings.load()["model"].partition(":")[0]:
+            self.linking = asyncio.create_task(self._keyed(said["service"], str(said.get("key") or "")))
+        elif do == "connect" and (self.linking is None or self.linking.done()):
+            self.linking = asyncio.create_task(self.link(said))
+        elif do == "disconnect":
+            if self.job is None or self.job.done():
+                await self.unlink()
+        elif do == "answer" and self.reply and not self.reply.done() and said.get("id", self.questions) == self.questions:
             self.reply.set_result(said.get("yes") is True)
         elif do == "set" and said.get("key") in SWITCHES:
             settings.save({**settings.load(), said["key"]: said.get("value") is True})
             if self.session:
-                self.session.cfg.update(settings.load())
+                self.session.cfg.update(self._cfg())
             self.send(self.state())
         elif do in ("prepare", "listen", "ask"):
-            if self.job and not self.job.done():
+            if self.job and not self.job.done() or do == "listen" and self.ears and not self.ears.done():
                 return True  # one thing at a time
-            job = self.prepare() if do == "prepare" else self.listen() if do == "listen" else self.ask(str(said.get("text", ""))[:2000])
+            job = self.prepare(said.get("away") is True) if do == "prepare" else self.listen() if do == "listen" else self.ask(str(said.get("text", ""))[:2000])
             self.job = asyncio.create_task(self._run(job))
         return True
 
     async def close(self) -> None:
+        for t in (self.ears, self.linking):
+            if t:
+                t.cancel()
+        if self.ears:
+            await asyncio.gather(self.ears, return_exceptions=True)
         self.halt()
         if self.job:
             with contextlib.suppress(asyncio.TimeoutError, asyncio.CancelledError):

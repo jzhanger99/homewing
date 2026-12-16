@@ -81,6 +81,10 @@ def has_card(text: str) -> bool:
             return True
     return False
 
+def has_private_number(text: str) -> bool:
+    return has_card(text) or bool(re.search(r"(?<!\d)\d{3}[- ]\d{2}[- ]\d{4}(?!\d)", text))
+
+
 def clean(text: str, limit: int | None = None) -> str:
     """Remove control and direction-changing characters, which could disguise what an approval says."""
     text = "".join(c if c == "\n" or unicodedata.category(c) not in ("Cc", "Cf", "Cs", "Co") else " " for c in text)

@@ -23,14 +23,16 @@ ON, OFF = {"on", "yes", "true", "1"}, {"off", "no", "false", "0"}
 HELP = "Type a request, or: talk, good, bad, stop (Ctrl+C while it works), quit"
 
 
-def speak(text: str, cfg: dict) -> None:
-    """Say the answer aloud with the voice of the operating system."""
+def speak(text: str, cfg: dict) -> subprocess.Popen | None:
+    """Say the answer aloud with the voice of the operating system. Returns the voice, which ends when it has finished."""
     command = shutil.which("say") or shutil.which("espeak-ng") or shutil.which("espeak")
     if cfg["speak"] and command and text:
         args = [command, "-f", "-"] if command.endswith("say") else [command, "--stdin"]
         p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
         p.stdin.write(text[:600])
         p.stdin.close()
+        return p
+    return None
 
 
 async def read(prompt: str) -> str:
@@ -109,26 +111,27 @@ class Session:
         print(f"\n  Homewing wants to: {what}\n  It asks because {why}.")
         return (await read("  Allow it this once? [y/N] ")).lower() in ("y", "yes")
 
-    async def ask(self, request: str) -> agent.Outcome:
+    async def ask(self, request: str, sure: bool = True) -> agent.Outcome:
         for _ in range(3):
             if not self.browser.open:  # the user closed the window
                 self.browser = agent.new_browser(self.cfg)
                 await self.browser.start()
-            out = await self._once(request)
+            out = await self._once(request, sure)
             if out.status != "needs_you" or self.cfg["headless"] or not sys.stdin.isatty():
                 break
             print(out.text)
             if (await read("Press Enter when you have done it, or type skip: ")).lower() == "skip":
                 break
         self.last = out
-        self.history.append((request, out.text))
+        if sure or out.status in ("done", "asked"):
+            self.history.append((request, out.text))
         return out
 
-    async def _once(self, request: str) -> agent.Outcome:
+    async def _once(self, request: str, sure: bool) -> agent.Outcome:
         kill, loop, began = KillSwitch(), asyncio.get_running_loop(), time.monotonic()
         show = (lambda _: None) if self.quiet else lambda m: print(f"  {m.split('  ', 1)[-1]}")
         task = asyncio.create_task(agent.run(request, self.browser, self.cfg, self.model, confirm=self.confirm, show=show,
-                                             history=self.history, killswitch=kill, tell=self.tell))  # fmt: skip
+                                             history=self.history, killswitch=kill, tell=self.tell, sure=sure))  # fmt: skip
 
         def stop() -> None:  # first the engine's own stop, then also whatever it is waiting for
             kill.trigger("you stopped it")

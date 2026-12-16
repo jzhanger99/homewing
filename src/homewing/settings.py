@@ -12,6 +12,7 @@ from . import rules
 DEFAULTS: dict[str, Any] = {
     "model": "ollama:qwen3.5:4b",  # any Freefall provider spec; only local ones run unless allow_remote is on
     "allow_remote": False,
+    "model_url": "",  # the address of an openai-compatible model
     "stt": "parakeet:v3",  # speech to text on this computer
     "channel": "chrome",  # "chromium" uses the browser Playwright installs
     "headless": False,

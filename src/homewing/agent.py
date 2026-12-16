@@ -25,7 +25,7 @@ from freefall.safety.gate import FOCUS_KEYS, TEXT_VERBS, SafetyGate, Verdict
 from freefall.safety.killswitch import KillSwitch
 from urllib.parse import unquote_plus, urlsplit
 
-from . import instant, learn, rules
+from . import connect, instant, learn, rules
 from .page import Browser
 
 PROMPT = """You are Homewing. You use a web browser for the user by writing command lines. Each line runs as soon as you write it.
@@ -378,8 +378,9 @@ class Mind:
 class Gate(SafetyGate):
     """Freefall's gate with the rules that need to know the page."""
 
-    def __init__(self, browser: Browser, request: str, seen=lambda: "", **kw):
+    def __init__(self, browser: Browser, request: str, seen=lambda: "", sure=True, **kw):
         super().__init__(LocalDecider(), live=True, **kw)
+        self.sure = sure  # False for something overheard that was judged to be a request. See _only_looks
         self.seen = seen  # everything read in this task
         self.browser, self.request = browser, request
         self._warned: set[str] = set()
@@ -392,12 +393,35 @@ class Gate(SafetyGate):
         return None
 
     async def assess(self, cmd, frame=None, context="", under="", targets=(), held=(), allow_fast=True) -> Verdict:
+        v = await self._assess(cmd, frame, context, under, targets, held, allow_fast)
+        if v.action == "allow" and not self.sure and not self._only_looks(cmd, targets):
+            return Verdict("confirm", "you did not say its name, so it is checking that you meant this")
+        return v
+
+    def _only_looks(self, cmd, targets) -> bool:
+        """Opening, searching, reading and scrolling change nothing that matters, if it turns out nobody asked."""
+        a, b = cmd.args, self.browser
+        table = b.elements.latest
+        if cmd.verb == "el_press":
+            info = table.infos.get(a["el"]) if table and table.table == a.get("table") else None
+            return bool(info and info["role"] == "link" and self._plain_link(info))
+        if cmd.verb in TEXT_VERBS or cmd.verb == "press" and set(a["keys"]) & FOCUS_KEYS:
+            info = table.infos.get(a.get("el")) if table and table.table == a.get("table") else None
+            info = info or next((i for t in targets if (i := self._info(t))), None) or self._info(b.focus)
+            return bool(info and (info.get("search") or _LOOKUP.search(info.get("label", ""))))
+        if cmd.verb == "press":
+            return set(a["keys"]) <= {"cmd", "[", "]"} or set(a["keys"]) <= {"pageup", "pagedown", "home", "end", "up", "down", "escape"}
+        return cmd.verb in ("open", "wait", "scroll", "note", "answer", "done", "look")
+
+    async def _assess(self, cmd, frame=None, context="", under="", targets=(), held=(), allow_fast=True) -> Verdict:
         a, b = cmd.args, self.browser
         if cmd.verb == "open":
             try:
                 url = rules.check_url(to_url(a["text"]), b.cfg["blocked_sites"])
             except rules.Refused as exc:
                 return Verdict("deny", str(exc))
+            if url.startswith(instant.WEB_SEARCH) and rules.has_private_number(unquote_plus(url)):
+                return Verdict("deny", "Homewing never searches for card or social security numbers")
             why = rules.url_risk(url) or self._leaks(url)
             return Verdict("confirm", why) if why else Verdict("allow")
         table = b.elements.latest
@@ -788,10 +812,13 @@ def get_model(cfg: dict):
     vendor, name = check_name(cfg["model"])
     config = Config(provider=cfg["model"])
     if not cfg["allow_remote"]:
-        address = config.base_url_unchecked(vendor) if vendor in LOCAL else ""
+        own = cfg.get("model_url", "") if vendor == "openai-compatible" else ""
+        address = own or config.base_url_unchecked(vendor) if vendor in LOCAL else ""
         here = address and _is_loopback(urlsplit(address).hostname)
         if not here or vendor == "ollama" and _runs_elsewhere(address, name):
             raise PermissionError(f"{cfg['model']} does not run on this computer. To allow that: homewing set allow_remote on")
+    if vendor in connect.SERVICES:
+        return connect.Connected(vendor, name, connect.key_for(vendor), cfg.get("model_url", ""))
     return get_provider(cfg["model"], config)
 
 
@@ -830,8 +857,11 @@ def describe(cmd, browser: Browser) -> str:
     return out
 
 
-async def run(request: str, browser: Browser, cfg: dict, model, *, confirm, show=lambda line: None, tell=None, history=(), killswitch=None) -> Outcome:  # fmt: skip
-    """Do one request. `confirm(question, why)` asks the user about a risky step and returns True or False."""
+async def run(request: str, browser: Browser, cfg: dict, model, *, confirm, show=lambda line: None, tell=None, history=(), killswitch=None, sure=True) -> Outcome:  # fmt: skip
+    """Do one request. `confirm(question, why)` asks the user about a risky step and returns True or False.
+
+    Without `sure`, it was overheard and only judged to be a request: then it may look things up, but asks before it
+    changes anything, and nothing is kept from it."""
     if not cfg["browser"]:
         raise PermissionError("Browser control is off. To turn it on: homewing allow browser")
     began = time.monotonic()
@@ -851,6 +881,7 @@ async def run(request: str, browser: Browser, cfg: dict, model, *, confirm, show
     async def ask(cmd, verdict) -> bool:
         ok = await confirm(describe(cmd, browser), verdict.reason)
         brain.declined = not ok
+        gate.sure = gate.sure or ok
         return ok
 
     async def answer(message: str) -> bool:
@@ -860,9 +891,10 @@ async def run(request: str, browser: Browser, cfg: dict, model, *, confirm, show
 
     browser.ask = answer
 
+    gate = Gate(browser, request, seen=lambda: brain.seen, sure=sure, confirm=ask)
     brain = Agent(
         provider=mind, decider=None, ring=browser.ring, executor=browser, elements=browser.elements,
-        gate=Gate(browser, request, seen=lambda: brain.seen, confirm=ask), clock=browser.clock, killswitch=kill,
+        gate=gate, clock=browser.clock, killswitch=kill,
         printer=lambda msg: show(msg) if msg.startswith("cmd ") else None,
         config=BrainConfig(
             max_turns=cfg["max_turns"] + known, max_seconds=240, max_tokens=400, dry_run=False, verify_done=False,
@@ -875,7 +907,7 @@ async def run(request: str, browser: Browser, cfg: dict, model, *, confirm, show
     status = "declined" if brain.declined else "needs_you" if browser.robot else result.status
     out = Outcome(status, result.summary or result.error or "", time.monotonic() - began, result.turns, len(mind.seconds),
                   brain.unconfirmed, steps=brain.done_so_far)  # fmt: skip
-    if status == "done":
+    if status == "done" and sure:
         if cfg["remember_tasks"] and not mind.used_plan and all(s["do"] != "other" for s in brain.steps):
             out.recipe = learn.remember(request, start, brain.steps, answers=bool(brain.said))
         if cfg["save_training_data"] and not brain.unconfirmed:

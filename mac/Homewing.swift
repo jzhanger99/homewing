@@ -126,6 +126,15 @@ final class Model: ObservableObject {
     @Published var open = false { didSet { if open != oldValue { changed() } } }  // the bar shows the conversation
     @Published var keep = UserDefaults.standard.object(forKey: "bar") as? Bool ?? true { didSet { UserDefaults.standard.set(keep, forKey: "bar"); changed() } }
     private var asked = Date.distantPast
+    private var questionID = 0
+    @Published var byName = false  // without a model on this Mac to tell requests from talk, the name is needed
+    @Published var away = false  // during setup: the user wants an AI service, not a model on this Mac
+    @Published var handsfree = false { didSet { if handsfree != oldValue { changed() } } }  // the microphone stays on
+    @Published var stays = UserDefaults.standard.object(forKey: "stays") as? Bool ?? true { didSet { UserDefaults.standard.set(stays, forKey: "stays") } }
+    @Published var offering = false { didSet { changed() } }  // asks once whether it may stay on
+    @Published var called = false  // it heard its name, and waits for the rest
+    @Published var next = ""  // heard while something else was being done
+    @Published var link = Link()
     @Published var steps: [String] = []
     @Published var answer = ""
     @Published var good = true
@@ -135,6 +144,10 @@ final class Model: ObservableObject {
     @Published var trouble = ""
     @Published var missing: [String]? = nil
     @Published var settings: [String: Bool] = [:]
+    @Published var service = "ollama"
+    @Published var modelName = ""
+    @Published var models: [String] = []
+    private var gaveKey = false
     @Published var micOff = false
     @Published var shortcut = "Control + Space"
     @Published var clash = ""
@@ -155,12 +168,19 @@ final class Model: ObservableObject {
         case "state":
             missing = m["missing"] as? [String] ?? []
             settings = m.compactMapValues { $0 as? Bool }
+            service = m["service"] as? String ?? "ollama"
+            modelName = m["model"] as? String ?? ""
+            models = m["models"] as? [String] ?? []
+            if service != "ollama", m["keyed"] as? Bool == false, !gaveKey {  // the engine keeps no keys: it gets this one from the keychain, once
+                gaveKey = true
+                if let key = Keychain.read(service), !key.isEmpty { engine.say(["do": "key", "service": service, "key": key]) }
+            }
             if missing == [] { progress = nil }
         case "progress": progress = (m["what"] as? String ?? "", m["part"] as? Double)
         case "listening": phase = .listening
         case "level": level = m["v"] as? Double ?? 0
         case "heard":
-            if text.isEmpty { phase = .resting; trouble = "I did not hear anything. Press \(shortcut) to try again, or type." } else { phase = .working; say(text, mine: true) }
+            if text.isEmpty { phase = .resting; trouble = "I did not hear anything. Press \(shortcut) to try again, or type." } else { phase = .working; next = ""; trouble = ""; answer = ""; steps = []; say(text, mine: true) }
         case "step":
             phase = .working
             steps = Array((steps + [text]).suffix(4))
@@ -168,6 +188,7 @@ final class Model: ObservableObject {
             let what = m["what"] as? String ?? ""
             question = (what.prefix(1).uppercased() + what.dropFirst(), m["why"] as? String ?? "")
             asked = Date()
+            questionID = m["id"] as? Int ?? 0
             phase = .asking
             open = true
         case "answer":
@@ -179,11 +200,27 @@ final class Model: ObservableObject {
             if isReady, chat.last?.mine == true { say(text, good: false) } else { trouble = text }
             progress = nil
             phase = .resting
+        case "handsfree":
+            handsfree = m["value"] as? Bool ?? false
+            byName = m["name"] as? Bool ?? false
+            called = false
+            if let why = m["why"] as? String, !why.isEmpty { trouble = why; open = true }
+        case "queued": next = text
+        case "called":
+            called = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6) { self.called = false }
+        case "connected":
+            link.keep(m["service"] as? String ?? link.service)
+            link = Link()
+            away = false
+        case "unconnected": link.busy = false; link.trouble = text
         case "idle":
             if phase != .listening, chat.last?.mine == true { say("Stopped.") }
             if busy { phase = .resting }
         case "ended":
             progress = nil
+            handsfree = false
+            gaveKey = false
             if busy { phase = .resting; trouble = "Homewing stopped unexpectedly. Please try again." }
         default: break
         }
@@ -193,20 +230,59 @@ final class Model: ObservableObject {
     private func clear() { steps = []; answer = ""; trouble = ""; level = 0 }
     private func say(_ text: String, mine: Bool = false, good: Bool = true) { chat = Array((chat + [Line(mine: mine, text: text, good: good)]).suffix(40)) }
 
+    /// The microphone button and the shortcut: on with one press, off with the next.
+    func microphone() {
+        if handsfree { return rest() }
+        if phase == .listening { return stop() }
+        guard stays else { return listen() }
+        if !UserDefaults.standard.bool(forKey: "staysAgreed") { offering = true; open = true } else { stayOn() }
+    }
+
+    func stayOn() {
+        UserDefaults.standard.set(true, forKey: "staysAgreed")
+        offering = false
+        withMicrophone { self.engine.say(["do": "handsfree", "value": true]) }
+    }
+
+    func rest() { engine.say(["do": "handsfree", "value": false]) }
+
     func listen() {
-        guard isReady, !busy else { return }
+        offering = false
+        guard isReady, !busy, !handsfree else { return }
         clear()
         open = true
-        switch AVCaptureDevice.authorizationStatus(for: .audio) {
-        case .authorized:
-            micOff = false
-            phase = .listening
-            engine.say(["do": "listen"])
-        case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .audio) { yes in DispatchQueue.main.async { yes ? self.listen() : (self.micOff = true) } }
-        default: micOff = true
+        withMicrophone {
+            self.phase = .listening
+            self.engine.say(["do": "listen"])
         }
         changed()
+    }
+
+    private func withMicrophone(_ go: @escaping () -> Void) {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: micOff = false; go()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { yes in DispatchQueue.main.async { self.micOff = !yes; if yes { go() }; self.changed() } }
+        default: micOff = true; open = true; changed()
+        }
+    }
+
+    // ---- another AI service
+
+    func connect(model: String? = nil) {
+        link.busy = true
+        link.trouble = ""
+        var m: [String: Any] = ["do": "connect", "service": link.service, "model": model ?? link.model]
+        if !link.key.isEmpty { m["key"] = link.key.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if link.service == "openai-compatible" { m["url"] = link.url.trimmingCharacters(in: .whitespacesAndNewlines) }
+        engine.say(m)
+    }
+
+    func pick(_ model: String) { link = Link(service: service); connect(model: model) }
+
+    func disconnect() {
+        Keychain.delete(service)
+        engine.say(["do": "disconnect"])
     }
 
     func send() {
@@ -228,7 +304,7 @@ final class Model: ObservableObject {
         // A click that was already on its way when the question came up is not a yes.
         guard !yes || Date().timeIntervalSince(asked) > 0.8 else { return }
         phase = .working
-        engine.say(["do": "answer", "yes": yes])
+        engine.say(["do": "answer", "yes": yes, "id": questionID])
         changed()
     }
 
@@ -247,7 +323,9 @@ final class Model: ObservableObject {
         }
     }
 
-    func prepare() {
+    /// `away`: the user wants an AI service, so the model for this Mac (most of the download) is left out.
+    func prepare(away: Bool = false) {
+        self.away = away
         trouble = ""
         progress = ("Setting up Homewing", nil)
         DispatchQueue.global().async {
@@ -256,7 +334,7 @@ final class Model: ObservableObject {
                 DispatchQueue.main.async {
                     self.engine.start()
                     self.set("browser", true)  // the button says so
-                    self.engine.say(["do": "prepare"])
+                    self.engine.say(["do": "prepare", "away": away])
                     AVCaptureDevice.requestAccess(for: .audio) { _ in }
                 }
             } catch {
@@ -264,6 +342,43 @@ final class Model: ObservableObject {
             }
         }
     }
+}
+
+/// What the user fills in to connect an AI service.
+struct Link {
+    var service = "anthropic", key = "", url = "", model = ""
+    var busy = false, trouble = ""
+    func keep(_ service: String) { if !key.isEmpty { Keychain.write(service, key.trimmingCharacters(in: .whitespacesAndNewlines)) } }
+}
+
+struct Service: Identifiable {
+    let id: String, name: String, keys: String
+    static let all = [
+        Service(id: "anthropic", name: "Anthropic (Claude)", keys: "https://platform.claude.com/settings/keys"),
+        Service(id: "openai", name: "OpenAI (GPT)", keys: "https://platform.openai.com/api-keys"),
+        Service(id: "gemini", name: "Google (Gemini)", keys: "https://aistudio.google.com/apikey"),
+        Service(id: "openrouter", name: "OpenRouter (many models)", keys: "https://openrouter.ai/settings/keys"),
+        Service(id: "deepseek", name: "DeepSeek", keys: "https://platform.deepseek.com/api_keys"),
+        Service(id: "openai-compatible", name: "Another service", keys: ""),
+    ]
+    static func name(_ id: String) -> String { all.first { $0.id == id }?.name ?? id }
+}
+
+/// Keys are kept in the macOS keychain, and nowhere else.
+enum Keychain {
+    private static func item(_ service: String) -> [CFString: Any] {
+        [kSecClass: kSecClassGenericPassword, kSecAttrService: "Homewing", kSecAttrAccount: service]
+    }
+    static func read(_ service: String) -> String? {
+        var found: CFTypeRef?
+        let ok = SecItemCopyMatching(item(service).merging([kSecReturnData: true]) { $1 } as CFDictionary, &found)
+        return ok == errSecSuccess ? (found as? Data).flatMap { String(data: $0, encoding: .utf8) } : nil
+    }
+    static func write(_ service: String, _ key: String) {
+        delete(service)
+        SecItemAdd(item(service).merging([kSecValueData: Data(key.utf8), kSecAttrLabel: "Homewing: \(Service.name(service))"]) { $1 } as CFDictionary, nil)
+    }
+    static func delete(_ service: String) { SecItemDelete(item(service) as CFDictionary) }
 }
 
 func openMicrophoneSettings() {
@@ -300,19 +415,20 @@ struct BarView: View {
     @ObservedObject var model: Model
     @FocusState private var typing: Bool
     private var halted: Bool { model.phase == .working || model.phase == .asking }
+    private var hearing: Bool { model.handsfree || model.phase == .listening }
     private var prompt: String {
         switch model.phase {
         case .listening: return "Listening… or type here"
         case .working: return model.open ? "Working on it…" : model.steps.last.map { $0 + "…" } ?? "Working on it…"
         case .asking: return "Waiting for you"
-        default: return model.updating ? "Updating…" : model.isStarting ? "Starting…" : "Ask Homewing…"
+        default: return model.updating ? "Updating…" : model.isStarting ? "Starting…" : model.called ? "Yes?" : model.handsfree ? (model.byName ? "Listening. Start with “Homewing”." : "Listening. Just say what you need.") : "Ask Homewing…"
         }
     }
 
     var body: some View {
         VStack(spacing: 0) {
             bar
-            if model.open && (!model.chat.isEmpty || !model.trouble.isEmpty || model.micOff || model.phase == .asking) {
+            if model.open && (!model.chat.isEmpty || !model.trouble.isEmpty || model.micOff || model.offering || model.phase == .asking) {
                 Divider()
                 conversation
             }
@@ -339,21 +455,20 @@ struct BarView: View {
             if halted {
                 ProgressView().controlSize(.small)
                 Button("Stop", action: model.stop)
-            } else {
-                Button { model.phase == .listening ? model.stop() : model.listen() } label: {
-                    Image(systemName: model.phase == .listening ? "waveform" : "mic.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(width: 30, height: 30)
-                        .foregroundStyle(model.phase == .listening ? .white : .primary)
-                        .background(Circle().fill(model.phase == .listening ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.quaternary)))
-                        .scaleEffect(model.phase == .listening ? 1 + 0.18 * model.level : 1)
-                        .animation(.easeOut(duration: 0.1), value: model.level)
-                }
-                .buttonStyle(.plain)
-                .disabled(model.isStarting)
-                .help("Talk (\(model.shortcut))")
-                .accessibilityLabel(model.phase == .listening ? "Stop listening" : "Talk")
             }
+            Button(action: model.microphone) {
+                Image(systemName: hearing ? "waveform" : "mic.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .frame(width: 30, height: 30)
+                    .foregroundStyle(hearing ? .white : .primary)
+                    .background(Circle().fill(hearing ? AnyShapeStyle(Color.red) : AnyShapeStyle(.quaternary)))
+                    .scaleEffect(hearing ? 1 + 0.18 * model.level : 1)
+                    .animation(.easeOut(duration: 0.1), value: model.level)
+            }
+            .buttonStyle(.plain)
+            .disabled(model.isStarting || halted && !model.handsfree)
+            .help(hearing ? "Listening. Press to stop (\(model.shortcut))" : "Talk (\(model.shortcut))")
+            .accessibilityLabel(hearing ? "Stop listening" : "Start listening")
             if !model.chat.isEmpty {
                 Button { model.open.toggle() } label: {
                     Image(systemName: model.open ? "chevron.up" : "chevron.down").frame(width: 22, height: 30).contentShape(Rectangle())
@@ -392,6 +507,18 @@ struct BarView: View {
                         // No key presses this by accident: approving takes a click.
                         Button("Allow once") { model.answer(true) }
                         Button("Don’t allow") { model.answer(false) }.buttonStyle(.borderedProminent)
+                    }
+                }
+            }
+            if !model.next.isEmpty { Label("Next: \(model.next)", systemImage: "clock").foregroundStyle(.secondary).lineLimit(1) }
+            if model.offering {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Keep listening until you turn it off?").font(.headline)
+                    Text("Say what you need, whenever you need it. Homewing acts on what is meant for it and ignores other talk. All of that is decided on this Mac, and no sound is saved. If it misses you, start with “Homewing”. Press the red microphone, or say “stop listening”, to turn it off.")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Button("Keep listening", action: model.stayOn).buttonStyle(.borderedProminent)
+                        Button("Just this once", action: model.listen)
                     }
                 }
             }
@@ -449,7 +576,7 @@ struct MainView: View {
                     Text(model.isReady ? "Ask in the bar at the top of your screen, or press \(model.shortcut) and talk." : "Ask for something, and it uses a web browser for you.").foregroundStyle(.secondary)
                 }
             }
-            if model.isReady { home } else if let p = model.progress { working(p) } else { start }
+            if model.isReady { home } else if let p = model.progress { working(p) } else if model.missing?.contains("key") == true || model.away && model.missing == ["model"] { connect } else { start }
             if !model.trouble.isEmpty && !model.isReady { Text(model.trouble).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
         }
         .padding(28)
@@ -465,6 +592,7 @@ struct MainView: View {
             }
         }
         Divider()
+        ServiceView(model: model)
         HStack {
             Image(systemName: "keyboard").foregroundStyle(.secondary)
             Text("From any app:")
@@ -478,6 +606,7 @@ struct MainView: View {
         if settings {
             VStack(alignment: .leading, spacing: 8) {
                 Toggle("Keep the chat bar at the top of the screen", isOn: $model.keep)
+                Toggle("Keep listening until I turn it off", isOn: $model.stays)
                 ForEach(switches, id: \.0) { key, title in
                     Toggle(title, isOn: Binding(get: { model.settings[key] ?? false }, set: { model.set(key, $0) }))
                 }
@@ -498,19 +627,93 @@ struct MainView: View {
         }
     }
 
+    @ViewBuilder private var connect: some View {
+        ServiceView(model: model, first: true)
+        Button("Use a free model on this Mac instead") { model.service == "ollama" ? model.prepare() : model.disconnect() }.buttonStyle(.link)
+    }
+
+    private var updating: Bool { model.engine.installedBefore && model.missing?.contains("model") != true }
+
     @ViewBuilder private var start: some View {
         line("lock.fill", "Private", "The AI runs on this Mac. Your voice and requests are not sent to an AI company, and there is nothing to pay.")
         line("macwindow", "Its own browser", "It opens, reads, clicks and types there. It does not use your normal browser or its sign-ins. It asks before steps that look hard to undo.")
-        if model.engine.installedBefore { line("arrow.down.circle.fill", "An update to finish", "Up to 300 MB. What you already have is kept.") }
+        if updating { line("arrow.down.circle.fill", "An update to finish", "Up to 300 MB. What you already have is kept.") }
         else { line("arrow.down.circle.fill", "One download", "About 5 GB the first time, for the AI, its browser and the parts that run it.") }
         Button { model.prepare() } label: { Text("Allow and set up").frame(maxWidth: .infinity) }
             .buttonStyle(.borderedProminent).controlSize(.large).keyboardShortcut(.defaultAction)
+        if !updating {
+            Button("I have an AI account (Claude, GPT, Gemini…) and want to use that instead") { model.prepare(away: true) }.buttonStyle(.link)
+        }
     }
 
     @ViewBuilder private func working(_ p: (what: String, part: Double?)) -> some View {
         if let part = p.part { ProgressView(value: part) { Text(p.what) } currentValueLabel: { Text("\(Int(part * 100))%") } } else { ProgressView(value: nil as Double?) { Text(p.what) } }
         Text("You can keep using your Mac. If you close this window, setup goes on.").foregroundStyle(.secondary)
     }
+}
+
+/// Which AI does the thinking: the one on this Mac, or one from a company where the user has an account.
+struct ServiceView: View {
+    @ObservedObject var model: Model
+    var first = false  // during setup there is nothing else to show yet
+    @State private var connecting = false
+    private var away: Bool { model.service != "ollama" }
+    private var lost: Bool { model.missing?.contains("key") == true }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if !first {
+                HStack {
+                    Image(systemName: "brain").foregroundStyle(.secondary)
+                    Text("AI model:")
+                    if away && !lost && !model.models.isEmpty {
+                        Picker("Model", selection: Binding(get: { model.modelName }, set: model.pick)) {
+                            ForEach(model.models.contains(model.modelName) ? model.models : [model.modelName] + model.models, id: \.self) { Text($0) }
+                        }.labelsHidden().fixedSize().disabled(model.link.busy || model.busy)
+                    } else {
+                        Text(away ? model.modelName : "On this Mac (free and private)")
+                    }
+                    Spacer()
+                    if away { Button("Use this Mac instead", action: model.disconnect).disabled(model.busy) }
+                    else { Button(connecting ? "Cancel" : "Connect another…") { connecting.toggle(); model.link = Link() }.disabled(model.busy) }
+                }
+            }
+            if lost { Text("Homewing has no key for \(Service.name(model.service)). Paste it again, or use this Mac instead.").foregroundStyle(.secondary) }
+            else if away { Text("Your requests, and the text of the pages Homewing opens for them, go to \(Service.name(model.service)). They charge you for use.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+            if first || lost || connecting && !away { form }
+            else if !model.link.trouble.isEmpty { Text(model.link.trouble).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
+        }
+        .onAppear { if lost { model.link = Link(service: model.service) } }
+        .onChange(of: model.service) { connecting = false }
+    }
+
+    private var form: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Picker("Service", selection: $model.link.service) { ForEach(Service.all) { Text($0.name).tag($0.id) } }.fixedSize()
+            if model.link.service == "openai-compatible" { TextField("Address, such as https://api.example.com/v1", text: $model.link.url) }
+            if ["openai-compatible", "openrouter"].contains(model.link.service) { TextField("Model name (optional)", text: $model.link.model) }
+            HStack {
+                SecureField(model.link.service == "openai-compatible" ? "API key (if it needs one)" : "Paste your API key", text: $model.link.key).onSubmit { model.connect() }
+                if let page = URL(string: Service.all.first { $0.id == model.link.service }?.keys ?? "") { WebLink(title: "Get a key", url: page) }
+            }
+            Text("The key is kept in your Mac’s keychain. Your requests, and the text of the pages Homewing opens for them, will go to this company, which charges you for use. Your voice stays on this Mac. Connecting sends one tiny test request.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("Connect") { model.connect() }.buttonStyle(.borderedProminent)
+                    .disabled(model.link.busy || (model.link.service == "openai-compatible" ? model.link.url.isEmpty : model.link.key.isEmpty))
+                if model.link.busy { ProgressView().controlSize(.small); Text("Checking…").foregroundStyle(.secondary) }
+            }
+            if !model.link.trouble.isEmpty { Text(model.link.trouble).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
+        }
+        .textFieldStyle(.roundedBorder)
+        .padding(12)
+        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+struct WebLink: View {
+    let title: String, url: URL
+    var body: some View { Button(title) { NSWorkspace.shared.open(url) }.buttonStyle(.link) }
 }
 
 let switches = [("browser", "May use its browser window"), ("speak", "Say answers aloud"), ("remember_tasks", "Remember finished tasks, to repeat them faster"),
@@ -551,6 +754,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.escape = { [weak self] in self?.escape() }
         model.changed = { [weak self] in DispatchQueue.main.async { self?.update() } }
 
+        // Nobody is there to talk to it: the microphone goes off when the Mac sleeps or is locked.
+        let off: (Notification) -> Void = { [weak self] _ in if self?.model.handsfree == true { self?.model.rest() } }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main, using: off)
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main, using: off)
+        DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main, using: off)
+
         if model.engine.installed { model.engine.start() } else if model.engine.installedBefore { model.update() }
         update()
     }
@@ -587,7 +796,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func pressed() {
         guard model.isReady else { return showWindow() }
-        if model.phase == .listening { return model.stop() }
+        if model.handsfree || model.phase == .listening { return model.microphone() }
         show()
     }
 
@@ -596,12 +805,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         model.open = true
         update()
         panel.makeKeyAndOrderFront(nil)
-        model.listen()
+        if !model.busy { model.microphone() }
     }
 
     private func escape() {
         if model.busy { model.stop() }
         if model.phase == .working || model.phase == .asking { return }
+        model.offering = false
         model.open = false
         panel.orderOut(nil)  // gives the keyboard back to the app in front
         update()
@@ -613,7 +823,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             checked = true
             if !model.isReady { showWindow() }
         }
-        guard model.isStarting || model.isReady, model.keep || model.open || model.busy else { return panel.orderOut(nil) }
+        guard model.isStarting || model.isReady, model.keep || model.open || model.busy || model.handsfree else { return panel.orderOut(nil) }
         // Folded up, it stays off full-screen films and slides.
         panel.collectionBehavior = model.open ? [.canJoinAllSpaces, .fullScreenAuxiliary] : [.canJoinAllSpaces]
         host.layoutSubtreeIfNeeded()
@@ -675,7 +885,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             i.representedObject = key
         }
         if model.isReady {
-            add("Ask Homewing   (\(model.shortcut))", #selector(menuAsk))
+            add(model.handsfree ? "Stop listening   (\(model.shortcut))" : "Ask Homewing   (\(model.shortcut))", #selector(menuAsk))
             menu.addItem(.separator())
             for (key, title) in switches {
                 add(title, #selector(menuSwitch(_:)), on: model.settings[key] ?? false, key: key)
@@ -688,7 +898,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("Quit Homewing", #selector(menuQuit))
     }
 
-    @objc private func menuAsk() { show() }
+    @objc private func menuAsk() { pressed() }
     @objc private func menuKeep() { model.keep.toggle() }
     @objc private func menuSwitch(_ sender: NSMenuItem) { if let key = sender.representedObject as? String { model.set(key, sender.state == .off) } }
     @objc private func menuSite() { NSWorkspace.shared.open(URL(string: "https://github.com/jzhanger99/homewing")!) }

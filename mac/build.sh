@@ -37,7 +37,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>CFBundleVersion</key><string>$VERSION</string>
 <key>HomewingEngine</key><string>$(shasum -a 256 build/wheel/*.whl | cut -c1-16)</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
-<key>NSMicrophoneUsageDescription</key><string>Homewing listens after you press its shortcut, and writes down what you say on this Mac.</string>
+<key>NSMicrophoneUsageDescription</key><string>Homewing listens when you turn its microphone on, until you turn it off. What you say is written down on this Mac, and no sound is saved or sent.</string>
 </dict></plist>
 PLIST
 codesign --force --sign - "$APP/Contents/Resources/uv"

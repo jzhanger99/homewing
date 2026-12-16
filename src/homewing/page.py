@@ -136,6 +136,18 @@ class Browser:
         self._inflight: dict = {}
         self._count = 0
 
+    async def playing(self) -> bool:
+        """Whether a page makes sound right now: what a video says must not count as a request."""
+        for page in self._ctx.pages if self._ctx else []:
+            for frame in page.frames:
+                try:
+                    if await asyncio.wait_for(frame.evaluate(
+                        "[...document.querySelectorAll('video,audio')].some(m => !m.paused && !m.ended && !m.muted && m.volume > 0)"), 1):  # fmt: skip
+                        return True
+                except Exception:  # a frame that is loading or gone
+                    continue
+        return False
+
     # ------------------------------------------------------------ lifecycle
     async def start(self) -> None:
         from playwright.async_api import async_playwright
