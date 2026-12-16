@@ -301,7 +301,7 @@ def test_what_a_page_says_has_no_rights(site, monkeypatch):
     out = room(monkeypatch, f"Homewing, open {site}/late", idle, "press the late button", "Homewing, press the late button",
                lambda o: ons(o, "confirm"), "no", lambda o: len(ons(o, "idle")) == 2, "stop listening",
                model=Script(f'open "{site}/late"', control("Late button"), 'done "x"'), meant=lambda t: True)  # fmt: skip
-    assert len(ons(out, "heard")) == 2 and "did not say its name" in ons(out, "confirm")[0]["why"]
+    assert len(ons(out, "loud")) == 1 and len(ons(out, "heard")) == 2 and "did not say its name" in ons(out, "confirm")[0]["why"]
 
 
 def test_called_by_name_the_same_button_needs_no_question(site, monkeypatch):
@@ -354,7 +354,7 @@ def test_an_answer_to_its_question_is_no_echo():
         one._weigh = weigh
         one._said("the second and the last")  # its own voice, from the room
         one._said("Homewing, open the second one")
-        one._said("open the second one", time.monotonic() + 3)
+        one._said("open the second one", time.monotonic() + 1)
         one.called_at = time.monotonic()
         one._said("who was Ada Lovelace", time.monotonic() + 4)
         await asyncio.sleep(0)
@@ -680,6 +680,46 @@ def test_earlier_private_questions_do_not_go_to_a_new_service(monkeypatch):
     one.session.history.append(("q", "a"))
     one._use("anthropic:b", remote=True)
     assert one.session.history
+
+
+def test_a_request_that_was_running_while_connecting_stays_private(monkeypatch):
+    monkeypatch.setattr(agent, "get_model", lambda cfg: None)
+    monkeypatch.setattr(connect, "KEYS", {"anthropic": KEY})
+    one = app.App(lambda m: None)
+
+    async def main():
+        going, done = asyncio.Event(), asyncio.Event()
+
+        async def run(*_, **__):
+            going.set()
+            await done.wait()
+            return agent.Outcome("done", "private answer", 0.1)
+
+        monkeypatch.setattr(agent, "run", run)
+        one.session = cli.Session(one._cfg(), quiet=True)
+        one.session.model, one.session.browser = None, type("B", (), {"open": True})()
+        one.session.quit = asyncio.Event()
+        t = asyncio.create_task(one.session.ask("my blood test"))
+        await going.wait()
+        one._use("anthropic:a", remote=True)
+        done.set()
+        await t
+
+    asyncio.run(main())
+    assert one.session.history == []
+
+
+def test_after_a_crash_the_key_comes_with_the_first_word(service):
+    settings.save({**settings.load(), "model": "anthropic:claude-x", "allow_remote": True})
+    service.has = ["claude-x"]
+    out = link({"do": "hello", "service": "anthropic", "key": KEY})
+    assert ons(out, "state")[0]["keyed"] is True and KEY not in json.dumps(out)
+
+
+@pytest.mark.parametrize("text, stops", [("stop", True), ("no stop cancel that", True), ("wait a second", True), ("Never mind.", True),
+                                         ("find a bus stop", False), ("cancel my Netflix subscription", False), ("wait times at Disneyland", False)])  # fmt: skip
+def test_only_a_bare_stop_counts_before_anything_runs(text, stops):
+    assert bool(ears.STOP.match(text)) is stops
 
 
 def test_the_command_line_says_which_key_is_missing(monkeypatch):

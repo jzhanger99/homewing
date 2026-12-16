@@ -395,7 +395,7 @@ class Gate(SafetyGate):
     async def assess(self, cmd, frame=None, context="", under="", targets=(), held=(), allow_fast=True) -> Verdict:
         v = await self._assess(cmd, frame, context, under, targets, held, allow_fast)
         if v.action == "allow" and not self.sure and not self._only_looks(cmd, targets):
-            return Verdict("confirm", "you did not say its name, so it is checking that you meant this")
+            return Verdict("confirm", "you did not say its name, or its browser was making sound, so it is checking that you meant this")
         return v
 
     def _only_looks(self, cmd, targets) -> bool:

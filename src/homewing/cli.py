@@ -112,6 +112,7 @@ class Session:
         return (await read("  Allow it this once? [y/N] ")).lower() in ("y", "yes")
 
     async def ask(self, request: str, sure: bool = True) -> agent.Outcome:
+        kept = self.history  # a service that is connected meanwhile starts a new one
         for _ in range(3):
             if not self.browser.open:  # the user closed the window
                 self.browser = agent.new_browser(self.cfg)
@@ -124,7 +125,7 @@ class Session:
                 break
         self.last = out
         if sure or out.status in ("done", "asked"):
-            self.history.append((request, out.text))
+            kept.append((request, out.text))
         return out
 
     async def _once(self, request: str, sure: bool) -> agent.Outcome:

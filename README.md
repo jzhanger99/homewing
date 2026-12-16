@@ -34,7 +34,7 @@ Press the microphone (or the shortcut) once, and Homewing keeps listening until 
 - Say what you need. It does what was meant for it and ignores other talk. If it misses you, start with "Homewing".
 - Everything it hears is written down and judged on your Mac. No sound is saved or sent, and what was not meant for it is dropped.
 - If you did not say its name, it only looks things up. Each time it wants to press a button or fill something in, it asks for a click. A spoken "yes" never counts.
-- While its browser makes a sound, such as a video, it needs its name, and it asks before it changes anything. "Stop" ends what it is doing.
+- While its browser makes a sound, such as a video, and for some seconds after that, it needs its name, and it asks before it changes anything. "Stop" ends what it is doing.
 - It is always off when the app starts.
 
 On 60 written phrases that were not used to tune it, it acted on all 30 requests, and on 2 of 30 remarks that were not meant for it.

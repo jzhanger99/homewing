@@ -2,7 +2,7 @@
 
 In:  {"do": "hello" | "prepare" | "listen" | "handsfree" | "ask" | "answer" | "stop" | "set" | "key" | "connect" | "unconnect"
             | "disconnect" | "quit", ...}
-Out: {"on": "state" | "progress" | "listening" | "handsfree" | "called" | "queued" | "level" | "heard" | "step" | "confirm" | "answer"
+Out: {"on": "state" | "progress" | "listening" | "handsfree" | "called" | "loud" | "queued" | "level" | "heard" | "step" | "confirm" | "answer"
             | "connected" | "unconnected" | "error" | "idle", ...}
 It opens no port: only the app that started it can talk to it.
 """
@@ -342,7 +342,7 @@ class App:
             return False
         if began < self.stopped_at:  # said before Stop was pressed, and only now written out
             return True
-        if (self.weighing or self.job and not self.job.done()) and ears.halts(request):
+        if self.job and not self.job.done() and ears.halts(request) or self.weighing and ears.STOP.match(request):
             self.halt()
         elif self.reply:  # it waits for a yes or no. A yes takes a click: anyone in the room, or a video, could say it
             if ears.NO.match(request):
@@ -352,7 +352,7 @@ class App:
             self.send({"on": "called"})
         else:
             called = called or began - self.called_at < 6
-            if not called and began < self.quiet_at + 2 and ears.echoes(request, self.saying):
+            if not called and began < self.quiet_at + 0.5 and ears.echoes(request, self.saying):
                 return True  # the end of its own voice, from the room
             t = asyncio.create_task(self._weigh(request, called, began))
             self.weighing.add(t)
@@ -363,7 +363,9 @@ class App:
         async with self.one:
             playing = await self._playing(began)
             if not called:  # without the name, the model on this Mac decides. A playing video always needs the name
-                if playing or self.judge is None or not 1 < len(request.split()) <= 60:
+                if playing:
+                    return self.send({"on": "loud"})  # so that the app can say that it needs its name now
+                if self.judge is None or not 1 < len(request.split()) <= 60:
                     return
                 before = self.session.history[-1][0] if self.session and self.session.history else ""
                 if await asyncio.to_thread(ears.judge, request, self.judge, before) is not True:
@@ -427,7 +429,8 @@ class App:
         settings.save({**old, "model": model, "allow_remote": remote, "model_url": url})
         if self.session:
             if remote and (old["model"].partition(":")[0], old["model_url"]) != (model.partition(":")[0], url):
-                self.session.history.clear()  # what was asked before was not meant for this company
+                self.session.history = []  # what was asked before was not meant for this company
+                self.next.clear()
             self.session.cfg.update(self._cfg())
             self.session.model = agent.get_model(self.session.cfg)
         self.send(self.state())
@@ -492,6 +495,9 @@ class App:
         if do == "quit":
             return False
         if do == "hello":
+            if said.get("key") and said.get("service") == settings.load()["model"].partition(":")[0]:
+                self.linking = asyncio.create_task(self._keyed(said["service"], str(said["key"])))
+                return True
             if not self._away():
                 await self.start_ollama()
             self.send(self.state())

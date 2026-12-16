@@ -59,6 +59,8 @@ final class Engine {
         }
     }
 
+    var hello: () -> [String: Any] = { ["do": "hello"] }
+
     func start() {
         guard process == nil else { return }
         let p = Process(), to = Pipe(), from = Pipe()
@@ -81,7 +83,7 @@ final class Engine {
         do { try p.run() } catch { return hear(["on": "error", "text": error.localizedDescription]) }
         process = p
         input = to.fileHandleForWriting
-        say(["do": "hello"])
+        say(hello())
     }
 
     private func take(_ data: Data) {
@@ -134,6 +136,7 @@ final class Model: ObservableObject {
     @Published var offering = false { didSet { changed() } }  // asks once whether it may stay on
     @Published var starting = false { didSet { if starting != oldValue { changed() } } }  // getting ready for that can take some seconds
     var hears: Bool { handsfree || starting }
+    @Published var loud = Date.distantPast  // its browser made sound while something was said without the name
     @Published var called = false  // it heard its name, and waits for the rest
     @Published var next = ""  // heard while something else was being done
     @Published var link = Link()
@@ -150,7 +153,6 @@ final class Model: ObservableObject {
     @Published var modelName = ""
     @Published var models: [String] = []
     private var gaveKey = false
-    private var restarted = false
     private var attempt = 0
     private var tried: [Int: String] = [:]  // the key of each try to connect, until it is known whether it works
     @Published var micOff = false
@@ -165,7 +167,14 @@ final class Model: ObservableObject {
     var isStarting: Bool { updating || engine.installed && missing == nil }
     var busy: Bool { phase == .listening || phase == .working || phase == .asking }
 
-    init() { engine.hear = { [weak self] in self?.hear($0) } }
+    init() {
+        engine.hear = { [weak self] in self?.hear($0) }
+        // After a crash the engine needs the key again before the next request.
+        engine.hello = { [weak self] in
+            guard let from = self?.service, from != "ollama", let key = Keychain.read(from), !key.isEmpty else { return ["do": "hello"] }
+            return ["do": "hello", "service": from, "key": key]
+        }
+    }
 
     func hear(_ m: [String: Any]) {
         let text = m["text"] as? String ?? ""
@@ -202,12 +211,11 @@ final class Model: ObservableObject {
             answer = text
             good = m["ok"] as? Bool ?? true
             phase = .answered
-            restarted = false
             say(text, good: good)
             if settings["speak"] != true { open = true }
         case "error":
             if isReady, chat.last?.mine == true { say(text, good: false) } else { trouble = text }
-            open = true
+            if isReady { open = true }
             progress = nil
             phase = .resting
         case "handsfree":
@@ -217,6 +225,9 @@ final class Model: ObservableObject {
             called = false
             if let why = m["why"] as? String, !why.isEmpty { trouble = why; open = true }
         case "queued": next = text
+        case "loud":
+            loud = Date()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6) { if Date().timeIntervalSince(self.loud) > 5.5 { self.loud = .distantPast } }
         case "called":
             called = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 6) { self.called = false }
@@ -241,11 +252,6 @@ final class Model: ObservableObject {
             gaveKey = false
             if link.busy { link.busy = false; link.trouble = "Homewing stopped unexpectedly. Please try again." }
             if busy { phase = .resting; trouble = "Homewing stopped unexpectedly. Please try again." }
-            if service != "ollama", !restarted {  // so that it has the key again before the next request
-                restarted = true
-                missing = nil
-                engine.start()
-            }
         default: break
         }
         changed()
@@ -458,7 +464,7 @@ struct BarView: View {
         case .listening: return "Listening… or type here"
         case .working: return model.open ? "Working on it…" : model.steps.last.map { $0 + "…" } ?? "Working on it…"
         case .asking: return "Waiting for you"
-        default: return model.updating ? "Updating…" : model.isStarting ? "Starting…" : model.starting ? "Getting ready to listen…" : model.called ? "Yes?" : model.handsfree ? (model.byName ? "Listening. Start with “Homewing”." : "Listening. Just say what you need.") : "Ask Homewing…"
+        default: return model.updating ? "Updating…" : model.isStarting ? "Starting…" : model.starting ? "Getting ready to listen…" : model.called ? "Yes?" : model.handsfree ? (model.loud != .distantPast ? "A page is making sound. Start with “Homewing”." : model.byName ? "Listening. Start with “Homewing”." : "Listening. Just say what you need.") : "Ask Homewing…"
         }
     }
 

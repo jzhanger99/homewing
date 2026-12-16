@@ -26,6 +26,9 @@ _FIRST = re.compile(rf"^\W*(?:(?:hey|hi|hello|ok|okay|so|and|um|uh)\W+)*{_NAME}{
 _LAST = re.compile(rf"\s*[,.!?]\s*(?:hey\s+|ok(?:ay)?\s+)?{_NAME}\W*$", re.I)
 QUIT = re.compile(r"^(?:(?:please|okay|ok)\W+)*(?:stop listening|don'?t listen(?: any ?more)?|(?:microphone|mic) off|turn (?:off )?(?:the |your )?(?:microphone|mic)(?: off)?|go to sleep)(?:\W+(?:now|please|thanks?|thank you))*\W*$", re.I)
 _HALT = re.compile(r"\b(?:stop|cancel|never ?mind|abort|wait|hold on|hang on)\b", re.I)
+# The same, with nothing else in it: "find a bus stop" is a request.
+STOP = re.compile(r"^\W*(?:(?:please|okay|ok|no|oh|hey)\W+)*(?:stop|cancel|abort|wait|hold on|hang on|never ?mind)"
+                  r"(?:\W+(?:it|that|this|everything|an?|second|minute|moment|please|now|stop|cancel|wait|never ?mind))*\W*$", re.I)
 NO = re.compile(r"^\W*(?:no|nope|don'?t|do not|no thanks?|stop|cancel)\b", re.I)
 
 JUDGE = """Homewing is a voice assistant that uses a web browser: it opens sites, searches, looks things up and answers questions with them. Its microphone is on in a room. For each thing that was said, decide whether the speaker wants Homewing to do something.
