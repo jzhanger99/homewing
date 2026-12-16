@@ -1,0 +1,105 @@
+"""Instant steps: requests whose first step is plain from the words, done without asking the model.
+
+`steps()` returns the steps and whether they are the whole request. "Open YouTube and search for jazz" is complete;
+"look up Ada Lovelace on Wikipedia and tell me who her father was" gets a head start, and the model does the rest.
+"""
+
+from __future__ import annotations
+
+import re
+from urllib.parse import quote_plus
+
+WEB_SEARCH = "https://duckduckgo.com/?q="
+SITES = {
+    "youtube": "youtube.com", "gmail": "mail.google.com", "google": "google.com", "github": "github.com",
+    "reddit": "reddit.com", "twitter": "x.com", "wikipedia": "en.wikipedia.org", "amazon": "amazon.com",
+    "google maps": "google.com/maps", "google docs": "docs.google.com", "google drive": "drive.google.com",
+    "google calendar": "calendar.google.com", "hacker news": "news.ycombinator.com",
+}  # fmt: skip
+
+SEARCH = {
+    "google": "https://www.google.com/search?q=", "youtube": "https://www.youtube.com/results?search_query=",
+    "amazon": "https://www.amazon.com/s?k=", "wikipedia": "https://en.wikipedia.org/w/index.php?search=",
+    "github": "https://github.com/search?q=", "reddit": "https://www.reddit.com/search/?q=",
+    "google maps": "https://www.google.com/maps/search/",
+}  # fmt: skip
+_ON = "|".join(sorted(SEARCH, key=len, reverse=True))
+_SITE = "|".join(sorted(map(re.escape, SITES), key=len, reverse=True))
+_POLITE = re.compile(r"^(?:(?:hey|ok|okay|please|can you|could you|would you|will you|now|just|homewing)[\s,]+)+|[\s,]+(?:please|for me)$", re.I)
+_SPLIT = re.compile(r"\s*(?:,\s*(?:and\s+)?(?:then\s+)?|\s+and then\s+|\s+then\s+|\s+and\s+)(?=(?:open|go|visit|search|look|find|tell|say|play|click|press|show|give|read|"
+                    r"what|who|when|where|how|which|check|see|add|type|write|change|turn|scroll|pick|choose|select|sort|get|let)\b)", re.I)  # fmt: skip
+FIRST_VIDEO = "first video"  # the press is worked out once the results are on show
+_ADDRESS = r"(?:https?://)?[\w-]+(?:\.[\w-]+)+(?::\d+)?(?:/\S*)?"
+NAV = {"go back": "press cmd+[", "back": "press cmd+[", "go forward": "press cmd+]", "reload": "press cmd+r", "refresh": "press cmd+r",
+       "scroll down": "press pagedown", "scroll up": "press pageup", "page down": "press pagedown", "page up": "press pageup"}  # fmt: skip
+
+
+def to_url(text: str) -> str:
+    """`github.com`, a full address or a well-known name as an address; anything else is searched for."""
+    text = text.strip()
+    if text.lower() in SITES:
+        return "https://" + SITES[text.lower()]
+    if m := re.fullmatch(rf"(.+?),? (?:on |in )?({_ON})", text, re.I):
+        return SEARCH[m[2].lower()] + quote_plus(m[1])  # "Marie Curie Wikipedia"
+    if re.match(r"^[a-z][a-z0-9+.-]*:(?!\d)\S", text, re.I):
+        return text  # the gate refuses every scheme but http and https
+    if re.match(r"^(localhost|[\w-]+(\.[\w-]+)+)(:\d+)?([/?#]\S*)?$", text):
+        return ("http://" if text.startswith(("localhost", "127.")) else "https://") + text
+    return WEB_SEARCH + quote_plus(text)
+
+
+def _one(text: str) -> tuple[str, str] | None:
+    """(kind, what) for one plain instruction: an address to open, a search or a key."""
+    text = text.strip(" .!?")
+    while text != (text := _POLITE.sub("", text).strip()):
+        pass
+    if re.fullmatch(r"(?:play|open|start|watch|click|click on) (?:the )?(?:first|top) (?:video|one|result)", text, re.I):
+        return "video", ""
+    if text.lower() in NAV:
+        return "line", NAV[text.lower()]
+    if m := re.fullmatch(rf"(?:open|go to|visit|launch|start|bring up|show me|on|check)\s+(?:the |my )?({_ADDRESS})", text, re.I):
+        return "open", m[1]
+    if m := re.fullmatch(rf"(?:open|go to|visit|launch|start|bring up|show me|on|check|use)\s+(?:the |my )?({_SITE})(?: website| site)?", text, re.I):
+        return "open", "https://" + SITES[m[1].lower()]
+    if m := re.fullmatch(rf"(?:search|look up|look on|google)(?: the web| online)?(?: (?:on )?({_ON}))? for (.+?)(?: on ({_ON}))?", text, re.I):
+        return "search " + (m[1] or m[3] or "").lower(), m[2]
+    if m := re.fullmatch(rf"(?:look up|google|search) (.+?)(?: (?:on|in) ({_ON}))?", text, re.I):
+        return "search " + (m[2] or "").lower(), m[1]
+    return None
+
+
+def steps(request: str) -> tuple[list[str], bool]:
+    """Command lines to run at once, and whether they finish the request."""
+    out: list[str] = []
+    site = ""
+    parts = _SPLIT.split(request.strip())
+    for part in parts:
+        step = _one(part)
+        if step is None:
+            return out, False
+        kind, what = step
+        if kind == "video":
+            if not (out and "youtube.com/results" in out[-1]):
+                return out, False
+            out.append(FIRST_VIDEO)
+            continue
+        if kind == "line":
+            out.append(what)
+            continue
+        if kind == "open":
+            url = what if "://" in what else "https://" + what
+            site = next((s for s in SEARCH if url.rstrip("/") == "https://" + SITES[s]), "other")
+            if out and out[-1].startswith("open"):
+                out.pop()
+        else:
+            where = kind.removeprefix("search ").strip()
+            if not where and site == "other":
+                return out, False  # "open example.com and search for socks" means search there
+            if re.match(r"(?:it|that|this|them|these|those)\b", what, re.I):
+                return out, False
+            site = where or site
+            url = SEARCH.get(site, WEB_SEARCH) + quote_plus(what)
+            if out and out[-1].startswith("open"):
+                out.pop()  # the search page replaces the front page
+        out.append(f'open "{url}"')
+    return out, True

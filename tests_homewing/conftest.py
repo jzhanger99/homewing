@@ -1,0 +1,47 @@
+import http.server
+import threading
+
+import pytest
+
+PAGES = {
+    "/": "<title>Home</title><main><h1>Shop</h1><a href='/late'>Late</a><a href='/item'>Blue mug</a>"
+         "<form role=search action='/found'><input name=q aria-label='Search shop'></form></main>",
+    "/found": "<title>Results</title><main><p>Blue mug costs $14.50 today</p><button>Delete account</button></main>",
+    "/item": "<title>Blue mug</title><main><p>Price: $14.50</p><button onclick=\"document.title='Gone'\">Delete listing</button></main>",
+    "/late": "<title>Late</title><main id=m>Loading</main><script>setTimeout(()=>fetch('/slow').then(r=>r.text())"
+             ".then(t=>{m.innerHTML=t}),50)</script>",
+    "/slow": "<p>The secret word is marmalade</p><button>Late button</button>",
+    "/settings": "<title>Settings</title><main><select aria-label=Language><option>English<option>French</select>"
+                 "<button onclick=\"document.title='Deleted'\">Delete account</button></main>",
+    "/login": "<title>Sign in</title><main><input aria-label=Email><input type=password aria-label=Password></main>",
+    "/robot": "<title>One moment</title><main><p>Verify you are human</p><input type=checkbox aria-label='I am not a robot'></main>",
+    "/message": "<title>Chat</title><main><form action='/sent'><input name=m aria-label='Write a message'></form></main>",
+    "/sent": "<title>Sent</title><main>Sent</main>",
+}  # fmt: skip
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/slow":
+            threading.Event().wait(0.9)
+        body = PAGES.get(self.path.split("?")[0])
+        self.send_response(200 if body else 404)
+        self.send_header("content-type", "text/html")
+        self.end_headers()
+        self.wfile.write((body or "missing").encode())
+
+    def log_message(self, *_):
+        pass
+
+
+@pytest.fixture(scope="session")
+def site():
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+
+
+@pytest.fixture(autouse=True)
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOMEWING_HOME", str(tmp_path / "home"))

@@ -1,0 +1,117 @@
+"""JavaScript that reads a page: its visible controls, what each one is called, and its text."""
+
+COLLECT = r"""
+() => {
+  const SEL = 'a[href],button,input,textarea,select,summary,[contenteditable=""],[contenteditable=true],' +
+    '[role=button],[role=link],[role=tab],[role=menuitem],[role=option],[role=checkbox],[role=radio],' +
+    '[role=switch],[role=combobox],[role=textbox],[role=searchbox],[onclick]';
+  const els = [];
+  const walk = root => {
+    for (const el of root.querySelectorAll(SEL)) els.push(el);
+    for (const el of root.querySelectorAll('*')) if (el.shadowRoot) walk(el.shadowRoot);
+  };
+  walk(document);
+  // Only popups that can really be seen: many pages keep closed ones around, hidden.
+  const modals = [...document.querySelectorAll('dialog:modal,[aria-modal=true]')].filter(m => {
+    const r = m.getBoundingClientRect();
+    return r.width > 40 && r.height > 20 && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth &&
+      (!m.checkVisibility || m.checkVisibility({opacityProperty: true, visibilityProperty: true}));
+  });
+  return els.filter(el => {
+    const r = el.getBoundingClientRect();
+    if (r.width < 4 || r.height < 4 || r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth)
+      return false;
+    if (el.disabled || el.type === 'hidden') return false;
+    if (el.checkVisibility && !el.checkVisibility({opacityProperty: true, visibilityProperty: true})) return false;
+    // Skip what an open popup covers: it cannot be clicked, and listing it misleads the model.
+    return !modals.length || modals.some(m => m.contains(el));
+  }).slice(0, 150);
+}
+"""
+
+DESCRIBE = r"""
+el => {
+  if (!el || !el.isConnected) return null;
+  const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+  const tag = el.tagName.toLowerCase(), type = (el.getAttribute('type') || '').toLowerCase();
+  const isInput = tag === 'input' || tag === 'textarea' || tag === 'select';
+  const root = el.getRootNode();
+  const own = l => { if (!l) return ''; const c = l.cloneNode(true);  // a <label> can wrap the control and its options
+    c.querySelectorAll('select,input,textarea,button,script,style').forEach(n => n.remove()); return c.textContent; };
+  const byId = (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)
+    .map(id => root.getElementById && root.getElementById(id)).filter(Boolean).map(n => n.textContent).join(' ');
+  const img = el.querySelector && el.querySelector('img[alt],svg title,[aria-label]');
+  const pressable = ['submit', 'button', 'reset', 'image'].includes(type);
+  const label = clean(byId) || clean(el.getAttribute('aria-label')) ||
+    (isInput ? clean(own(el.labels && el.labels[0])) : '') ||
+    (isInput ? '' : clean(el.innerText)) || (pressable ? clean(el.value) || (type === 'submit' ? 'Submit' : '') : '') ||
+    clean(el.getAttribute('placeholder')) || clean(el.getAttribute('title')) || clean(el.getAttribute('alt')) ||
+    (img ? clean(img.getAttribute('alt') || img.getAttribute('aria-label') || img.textContent) : '') ||
+    clean(el.getAttribute('name'));
+  const editable = el.isContentEditable || tag === 'textarea' || (tag === 'input' &&
+    !['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'file', 'range', 'color'].includes(type));
+  const auto = (el.getAttribute('autocomplete') || '').toLowerCase();
+  const secret = type === 'password' || /cc-|password|one-time-code/.test(auto);
+  const KNOWN = ['button', 'link', 'tab', 'menuitem', 'option', 'checkbox', 'radio', 'switch', 'combobox', 'textbox',
+    'searchbox'];
+  const said = (el.getAttribute('role') || '').toLowerCase();  // free text, so only known values are passed on
+  const role = KNOWN.includes(said) ? said : (tag === 'a' ? 'link' : pressable ? 'button' : editable ? 'field' :
+    tag === 'input' ? (KNOWN.includes(type) ? type : 'field') : tag === 'select' ? 'select' : 'button');
+  const dialog = el.closest('dialog,[role=dialog],[role=alertdialog]');
+  const head = dialog && (dialog.querySelector('h1,h2,h3,[role=heading]') || dialog);
+  const form = el.closest('form');
+  // Every other name this control goes by. The page can make them disagree, so all of them are checked for risk.
+  const also = [isInput ? '' : clean(el.innerText), pressable ? clean(el.value) : '', clean(el.getAttribute('title')),
+    clean(el.getAttribute('aria-label')), label].map(s => s.slice(0, 2000)).filter((s, i, a) => s && a.indexOf(s) === i);
+  const row = el.closest('tr,li,[role=row],[role=listitem],article,dd');
+  let near = '';
+  if (row) {
+    const words = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+    while (words.nextNode() && near.length < 200)
+      if (!words.currentNode.parentElement.closest('button,[role=button],select,script,style')) near += ' ' + words.currentNode.textContent;
+    near = clean(near);
+  }
+  const pressesForm = form && (pressable || tag === 'button');
+  const entered = pressesForm ? [...form.elements].filter(f => f.value && !['hidden', 'submit', 'button', 'password',
+    'checkbox', 'radio'].includes(f.type)).slice(0, 8).map(f => [clean(f.getAttribute('aria-label') ||
+    own(f.labels && f.labels[0]) || f.placeholder || f.name), (f.value || '').slice(0, 1000),
+    /cc-|password|one-time-code/.test((f.getAttribute('autocomplete') || '').toLowerCase())]) : [];
+  const digits = el.getAttribute('inputmode') === 'numeric' && el.maxLength > 0 && el.maxLength <= 8 &&
+    (!label || /code|digit|pin|otp/i.test(label) && !/zip|post/i.test(label));
+  return {
+    role, label: label.slice(0, 120), also, near: near.slice(0, 80), entered, editable, secret: secret || digits,
+    file: type === 'file', nav: !!el.closest('nav,header,footer,[role=navigation]'),
+    select: tag === 'select' ? [...el.options].slice(0, 20).map(o => clean(o.text).slice(0, 60)) : null,
+    value: secret || digits || !isInput || pressable ? '' : tag === 'select' ?
+      clean(el.selectedOptions[0] && el.selectedOptions[0].text) : clean(el.value).slice(0, 80),
+    checked: (type === 'checkbox' || type === 'radio') ? el.checked : el.getAttribute('aria-checked') === 'true',
+    search: type === 'search' || role === 'searchbox' || !!el.closest('[role=search]') ||
+      (editable && (/\bsearch\b/i.test(label) || /^(q|query|search)$/i.test(el.getAttribute('name') || ''))),
+    dialog: head ? clean(head.innerText).slice(0, 200) : '',
+    sensitive_form: !!form && !!form.querySelector('input[type=password],[autocomplete*="cc-"]'),
+    href: tag === 'a' ? el.href : '',
+  };
+}
+"""
+
+TEXT = r"""
+full => {
+  const main = document.querySelector('main,article,[role=main]') || document.body;
+  if (!main) return '';
+  if (full) return (main.innerText || '').replace(/\n{3,}/g, '\n\n').slice(0, 60000);
+  const out = []; let size = 0;
+  const it = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const range = document.createRange();
+  while (it.nextNode() && size < 1800) {
+    const text = it.currentNode.textContent.replace(/\s+/g, ' ').trim();
+    const parent = it.currentNode.parentElement;
+    if (text.length < 3 || !parent || parent.closest('script,style,noscript,button,a,select,textarea')) continue;
+    range.selectNodeContents(it.currentNode);
+    const r = range.getBoundingClientRect();
+    if (!r.height || r.bottom < 0 || r.top > innerHeight) continue;
+    if (parent.checkVisibility && !parent.checkVisibility({opacityProperty: true, visibilityProperty: true})) continue;
+    out.push(text); size += text.length;
+  }
+  return out.join('\n').slice(0, 1800);
+}
+"""

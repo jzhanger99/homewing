@@ -3,13 +3,13 @@ requires = ["setuptools==84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "freefall"
-version = "0.2.0"
-description = "Open-source, model-agnostic voice-and-screen computer-use agent for macOS, with an experimental Windows CLI"
+name = "homewing"
+version = "0.1.0"
+description = "A private voice agent for your browser that runs on your own computer. Built on Freefall."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
-authors = [{ name = "Freefall contributors" }]
+authors = [{ name = "Homewing contributors" }, { name = "Freefall contributors" }]
 classifiers = [
   "Operating System :: MacOS :: MacOS X",
   "Operating System :: Microsoft :: Windows",
@@ -19,6 +19,11 @@ classifiers = [
 # Exact pins on purpose: this tool injects input into your computer, so the
 # dependency set is fixed and reviewed. Bump deliberately.
 dependencies = [
+  # Homewing's browser (src/homewing/page.py).
+  "playwright==1.66.0",
+  "greenlet==3.5.6",
+  "pyee==13.0.1",
+
   # MCP SDK and its additional runtime dependencies. 1.30.0 fixes the
   # advisories on 1.26.0 (GHSA-jpw9-pfvf-9f58, GHSA-hvrp-rf83-w775,
   # GHSA-vj7q-gjh5-988w and others); no new dependencies.
@@ -100,6 +105,7 @@ dev = ["pytest==9.2.0", "iniconfig==2.3.1", "packaging==26.4", "pluggy==1.7.0", 
        "coverage==7.18.0"]
 
 [project.scripts]
+homewing = "homewing.cli:main"
 freefall = "freefall.cli:main"
 
 [tool.setuptools.packages.find]
@@ -111,7 +117,7 @@ where = ["src"]
 freefall = ["tested_models.json", "update_keys.json"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "tests_homewing"]
 addopts = "-q"
 
 # CI gate (make ci, docs in CONTRIBUTING.md). Ruff runs on every Python file in

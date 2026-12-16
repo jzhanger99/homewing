@@ -1,0 +1,5 @@
+Homewing is built on Freefall (https://github.com/walidboulanouar/freefall),
+Copyright (c) 2026 Freefall contributors, used under the MIT License (see LICENSE).
+
+src/homewing/ and tests_homewing/ are Homewing's. Everything else, including src/freefall/, app/ and clients/,
+is Freefall's work, with its full history kept in this repository. Homewing is not affiliated with Freefall or OpenAI.
