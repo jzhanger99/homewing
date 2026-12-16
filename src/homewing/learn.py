@@ -24,7 +24,7 @@ _GAP = r"[\s,.;:!?\"']+"
 # "Open this one" depends on what is on show, so it must not be repeated somewhere else.
 _POINTING = re.compile(r"\b(this|that|these|those|here|it|its|them|current|page|screen|first|last|next|previous|top|bottom)\b", re.I)  # fmt: skip
 # A blank holds a name or a phrase. With one of these words it may hold another instruction.
-_MORE = re.compile(r"\b(and|but|or|if|then|unless|except|only|also|instead|not|don't|before|after|when)\b", re.I)
+_MORE = re.compile(r"[.;,\n]|\b(and|but|or|if|then|unless|except|only|also|instead|not|don't|before|after|when)\b", re.I)
 
 
 def _read(name: str) -> list[dict]:
@@ -63,7 +63,7 @@ def _pattern(request: str, typed: list[str]) -> tuple[str, list[int]] | None:
             out.append(re.escape(word.lower()))
     if all(w == "(.+?)" for w in out):
         return None
-    return r"\W*" + _GAP.join(out) + r"\W*", blanks
+    return r"\s*" + _GAP.join(out) + r"[\s.!?]*", blanks
 
 
 def remember(request: str, start: str, steps: list[dict], answers: bool) -> str | None:
@@ -145,6 +145,8 @@ def export(out: Path, only_good: bool = False) -> dict[str, int]:
     rows = [r for r in _read("training.jsonl")
             if (r["rating"] == "good" if only_good else r["outcome"] == "done" and r["rating"] != "bad")]  # fmt: skip
     tasks = list(dict.fromkeys(r["task"] for r in rows))
+    if not tasks:
+        return {"tasks": 0, "train": 0, "valid": 0}  # and leave an earlier export alone
     held_out = set(tasks[9::10]) or set(tasks[-1:] if len(tasks) > 1 else [])
     out.mkdir(parents=True, exist_ok=True)
     counts = {}

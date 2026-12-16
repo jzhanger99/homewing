@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import socket
 import unicodedata
@@ -14,7 +15,8 @@ class Refused(ValueError):
 
 # Words that mark a control as hard to undo. "\W?" lets "log out", "log-out" and "logout" all match.
 RISKY_WORDS = re.compile(
-    r"\b(add to (?:cart|basket|bag|trolley)|send|submit|post|publish|tweet|reply|share|invite|pay|payment|buy|purchase|order|check\W?out|"
+    r"\b(destroy|drop|clear (?:all|history|data)|terminate|revoke|leave|(?:start|begin) (?:\w+ )?trial|upgrade|rent|give|"
+    r"make (?:it )?public|save|wipe|disable|kick|ban|add to (?:cart|basket|bag|trolley)|send|submit|post|publish|tweet|reply|share|invite|pay|payment|buy|purchase|order|check\W?out|"
     r"subscribe|unsubscribe|donate|transfer|wire|withdraw|deposit|trade|sell|bid|book|reserve|delete|remove|erase|"
     r"trash|bin|discard|archive|empty|reset|format|uninstall|deactivate|"
     r"cancel (?:my )?(?:subscription|membership|plan|order|account)|close (?:my )?account|"
@@ -59,7 +61,7 @@ def robot_check(url: str, text: str, labels: list[str]) -> bool:
 
 
 SECRET_FIELD = re.compile(
-    r"pass\W?(?:word|code|phrase|wd)|\bpin\b|one.?time|\botp\b|\b2fa\b|\bmfa\b|"
+    r"pass\W?(?:word|code|phrase|wd)|\bpwd\b|^\W*(?:enter |your |the |\d.?digit )*code\W*$|\bpin\b|one.?time|\botp\b|\b2fa\b|\bmfa\b|"
     r"(?:verification|security|authenticat\w+|login|sms|\d.?digit)\W+code|enter (?:the|your) code|\bcv[vc]\d?\b|"
     r"card (?:number|no\b|num)|(?:credit|debit) card|\biban\b|sort code|social security|\bssn\b|routing n|account n(?:umber|o\b)|"
     r"api.?key|(?:secret|private|access) (?:key|token)|seed phrase|recovery (?:phrase|key|code)|"
@@ -114,7 +116,7 @@ def canonical_url(url: str) -> str:
 
 def url_risk(url: str) -> str:
     parts = urlsplit(url)
-    if len(url) > 300:
+    if len(url) > 180:
         return "the link is unusually long and could carry private text to another site"
     if parts.username is not None:
         return "the link contains sign-in details"
@@ -128,22 +130,57 @@ LINK_RISK = re.compile(
     r"(?:sign|log)\W?(?:out|off))\b", re.I)
 
 
+# A menu, close or arrow button needs no words. Any other button without letters cannot be judged.
+PLAIN_SIGNS = set("×✕✖<>‹›«»←→↑↓…☰+−-▶►⏸")
+
+
 def is_secret(info: dict) -> bool:
-    return bool(info.get("secret")) or bool(SECRET_FIELD.search(info.get("label", "")))
+    names = [info.get("label", ""), *info.get("also", [])]
+    if info.get("editable"):
+        names += info.get("hint", "").split("|")  # its name and id in the page, and the words beside it
+    return bool(info.get("secret")) or any(SECRET_FIELD.search(n) for n in names)
+
+
+def short_risk(text: str) -> str:
+    """The risky word in a short name such as "Send $500" or "Order now", but not in a title such as a headline."""
+    m = RISKY_WORDS.search(text)
+    return m.group(0).lower() if m and len(text.split()) <= 3 else ""
+
+
+def is_local(host: str) -> bool:
+    """An address on this computer or the user's own network, such as a router's settings page."""
+    try:
+        return not ipaddress.ip_address(host.strip("[]")).is_global
+    except ValueError:
+        return "." not in host or host.endswith((".local", ".localhost", ".internal", ".lan", ".home.arpa"))
+
+
+def site_name(text: str) -> str:
+    """What the user typed to block a site, as the bare name the rules compare."""
+    text = text.strip().lower()
+    try:
+        host = urlsplit(canonical_url(text.replace("*.", "", 1) if "://" in text else "https://" + text.removeprefix("*."))).hostname
+    except Refused as exc:
+        raise Refused(f"{text!r} is not a site. Write it like: example.com") from exc
+    if not host or "." not in host and host != "localhost":
+        raise Refused(f"{text!r} is not a site. Write it like: example.com")
+    return host.removeprefix("www.")
 
 
 def click_risk(info: dict, money_page: bool = False) -> str:
     """Why clicking this control must be approved, or "". Every name the control goes by is judged."""
     names = [info.get("label", ""), *info.get("also", [])]
-    if not any(n.strip() for n in names):
+    if not any(re.search(r"[^\W_]", n) or n.strip() in PLAIN_SIGNS for n in names):
         return "this control has no readable name"
     link = info.get("role") == "link" and info.get("href", "").startswith("http") and not info.get("dialog")
     for text in (*names, info.get("dialog", "")):
-        if m := (LINK_RISK if link else RISKY_WORDS).search(text):
-            return f'it may be hard to undo ("{m.group(0).lower()}")'
+        m = (LINK_RISK if link else RISKY_WORDS).search(text)
+        if word := m.group(0).lower() if m else short_risk(text) if link else "":
+            return f'it may be hard to undo ("{word}")'
     if info.get("role") == "button" and info.get("sensitive_form"):
         return "it submits a form that holds a password or payment details"
-    harmless = link or info.get("editable") or info.get("nav") or info.get("role") in ("select", "checkbox", "radio")
+    onward = re.search(r"\b(continue|next|proceed|complete|finish|go|ok|yes)\b", " ".join(names), re.I)
+    harmless = link and not onward or info.get("editable") or info.get("role") in ("select", "checkbox", "radio")
     return "this page takes payments" if money_page and not harmless else ""
 
 

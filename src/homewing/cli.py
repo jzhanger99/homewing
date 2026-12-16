@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
+import os
 import shutil
 import signal
 import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
 from freefall.safety.killswitch import KillSwitch
 
-from . import __version__, agent, learn, settings
+from . import __version__, agent, learn, rules, settings
 
 ON, OFF = {"on", "yes", "true", "1"}, {"off", "no", "false", "0"}
 HELP = "Type a request, or: talk, good, bad, stop (Ctrl+C while it works), quit"
@@ -31,15 +34,24 @@ def speak(text: str, cfg: dict) -> None:
 
 
 async def read(prompt: str) -> str:
-    try:
-        return (await asyncio.to_thread(input, prompt)).strip()
-    except EOFError:
-        return "quit"
+    """A line from the user. Waiting for the terminal, not for input(), lets Ctrl+C end it at once."""
+    print(prompt, end="", flush=True)
+    if sys.stdin.isatty() and os.name == "posix":
+        loop, ready = asyncio.get_running_loop(), asyncio.Event()
+        loop.add_reader(sys.stdin.fileno(), ready.set)
+        try:
+            await ready.wait()
+        finally:
+            loop.remove_reader(sys.stdin.fileno())
+        line = sys.stdin.readline()
+    else:
+        line = await asyncio.to_thread(sys.stdin.readline)
+    return line.strip() if line else "quit"
 
 
-async def listen(cfg: dict, chunks=None, stt=None) -> str:
+async def listen(cfg: dict, chunks=None, stt=None, patience: float = 12.0) -> str:
     """One spoken request, written out on this computer. Nothing is recorded to disk."""
-    from freefall.audio import VoicePipeline, make_stt, mic_chunks
+    from freefall.audio import EnergyVAD, make_stt, mic_chunks
     from freefall.audio.local_speech import is_local, problem
     from freefall.config import Config
 
@@ -47,20 +59,22 @@ async def listen(cfg: dict, chunks=None, stt=None) -> str:
         if not is_local(cfg["stt"]) and not cfg["allow_remote"]:
             raise PermissionError(f"{cfg['stt']} sends your voice away from this computer. To allow it: homewing set allow_remote on")
         if why := is_local(cfg["stt"]) and problem(cfg["stt"]):
-            raise RuntimeError(f"{why}\nTo add speech: homewing speech install")
+            raise RuntimeError(f"{why} To add speech: homewing speech install")
         stt = make_stt(cfg["stt"], Config())
-    heard: asyncio.Future[str] = asyncio.get_running_loop().create_future()
-    pipe = VoicePipeline(stt, None, on_final=lambda text: None if heard.done() or not text.strip() else heard.set_result(text))
-    task = asyncio.create_task(pipe.run(chunks if chunks is not None else mic_chunks()))
-    try:
-        await asyncio.wait({task, heard}, timeout=30, return_when=asyncio.FIRST_COMPLETED)
-        if task.done() and task.exception():
-            raise task.exception()
-        return heard.result() if heard.done() else ""
-    finally:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-        heard.cancel()
+    vad, heard, speaking = None, 0.0, False
+    async for pcm, rate in chunks if chunks is not None else mic_chunks():
+        # People stop to think in the middle of a request, so only a pause of over a second ends it.
+        vad = vad or EnergyVAD(rate=rate, hangover_ms=1100, noise_escape_ms=1500)
+        heard += len(pcm) / 2 / rate
+        for event in vad.feed(pcm, emit_speech=False):
+            speaking = event.kind == "start"
+            if event.kind == "end" and (text := (await stt.transcribe(event.pcm, rate)).strip()):
+                return text
+        if heard > patience and not speaking:
+            return ""
+    for event in vad.flush() if vad else ():
+        return (await stt.transcribe(event.pcm, rate)).strip()
+    return ""
 
 
 class Session:
@@ -72,7 +86,13 @@ class Session:
     async def __aenter__(self):
         if not self.cfg["browser"]:
             raise PermissionError("Browser control is off. To turn it on: homewing allow browser")
+        self.quit = asyncio.current_task().cancel  # Ctrl+C between tasks ends Homewing, and closes its window
+        with contextlib.suppress(NotImplementedError):  # Windows
+            asyncio.get_running_loop().add_signal_handler(signal.SIGINT, self.quit)
         self.model = agent.get_model(self.cfg)
+        ok, note = model_state(self.cfg)
+        if not ok:
+            raise RuntimeError(note)
         self.browser = agent.new_browser(self.cfg)
         await self.browser.start()
         return self
@@ -89,20 +109,10 @@ class Session:
 
     async def ask(self, request: str) -> agent.Outcome:
         for _ in range(3):
-            kill, loop = KillSwitch(), asyncio.get_running_loop()
-            try:
-                loop.add_signal_handler(signal.SIGINT, kill.trigger, "you stopped it")
-            except NotImplementedError:  # Windows
-                pass
-            try:
-                out = await agent.run(request, self.browser, self.cfg, self.model, confirm=self.confirm,
-                                      show=(lambda _: None) if self.quiet else lambda m: print(f"  {m.split('  ', 1)[-1]}"),
-                                      history=self.history, killswitch=kill)  # fmt: skip
-            finally:
-                try:
-                    loop.remove_signal_handler(signal.SIGINT)
-                except NotImplementedError:
-                    pass
+            if not self.browser.open:  # the user closed the window
+                self.browser = agent.new_browser(self.cfg)
+                await self.browser.start()
+            out = await self._once(request)
             if out.status != "needs_you" or self.cfg["headless"] or not sys.stdin.isatty():
                 break
             print(out.text)
@@ -111,6 +121,31 @@ class Session:
         self.last = out
         self.history.append((request, out.text))
         return out
+
+    async def _once(self, request: str) -> agent.Outcome:
+        kill, loop, began = KillSwitch(), asyncio.get_running_loop(), time.monotonic()
+        show = (lambda _: None) if self.quiet else lambda m: print(f"  {m.split('  ', 1)[-1]}")
+        task = asyncio.create_task(agent.run(request, self.browser, self.cfg, self.model, confirm=self.confirm, show=show,
+                                             history=self.history, killswitch=kill))  # fmt: skip
+
+        def stop() -> None:  # first the engine's own stop, then also whatever it is waiting for
+            kill.trigger("you stopped it")
+            task.cancel()
+
+        with contextlib.suppress(NotImplementedError):  # Windows
+            loop.add_signal_handler(signal.SIGINT, stop)
+        try:
+            return await task
+        except asyncio.CancelledError:
+            if not kill.stopped:
+                raise
+            return agent.Outcome("stopped", "", time.monotonic() - began)
+        except Exception as exc:
+            text = "the browser window was closed" if not self.browser.open else str(exc).split("\n")[0][:200]
+            return agent.Outcome("error", text or type(exc).__name__, time.monotonic() - began)
+        finally:
+            with contextlib.suppress(NotImplementedError):
+                loop.add_signal_handler(signal.SIGINT, self.quit)
 
 
 def report(out: agent.Outcome) -> str:
@@ -176,17 +211,22 @@ def ollama_models() -> list[str] | None:
         return None
 
 
+def model_state(cfg: dict) -> tuple[bool, str]:
+    vendor, _, name = cfg["model"].partition(":")
+    if vendor != "ollama" or os.environ.get("FREEFALL_OLLAMA_BASE_URL"):
+        return True, "not checked"
+    models = ollama_models()
+    if models is None:
+        return False, "Ollama is not running. Start the Ollama app, or run: ollama serve"
+    if name in models or name + ":latest" in models:
+        return True, "ready"
+    return False, f"The model {name} is not installed. Run: ollama pull {name}"
+
+
 def status(cfg: dict) -> int:
     from freefall.audio.local_speech import is_local, problem
 
-    models = ollama_models()
-    name = cfg["model"].partition(":")[2]
-    ok = True
-    if cfg["model"].startswith("ollama:"):
-        ok = bool(models and (name in models or name + ":latest" in models))
-        note = "ready" if ok else f"missing. Run: ollama pull {name}" if models is not None else "Ollama is not running. Start the Ollama app, or run: ollama serve"  # fmt: skip
-    else:
-        note = "not checked"
+    ok, note = model_state(cfg)
     print(f"Model        {cfg['model']}: {note}")
     why = problem(cfg["stt"]) if is_local(cfg["stt"]) else None
     print(f"Speech       {cfg['stt']}: {'not installed. Run: homewing speech install' if why else 'ready'}")
@@ -196,8 +236,12 @@ def status(cfg: dict) -> int:
     return 0 if ok else 1
 
 
-def setup(cfg: dict) -> int:
+def setup() -> int:
     """First run: say what each permission allows, and turn on only what the user agrees to."""
+    try:
+        cfg = settings.load()
+    except ValueError:  # a damaged file is replaced
+        cfg = dict(settings.DEFAULTS)
     print("Homewing works on this computer and starts with everything off. You choose what to turn on.\n")
     for key, what in settings.PERMISSIONS.items():
         cfg[key] = input(f"{what}? [y/N] ").strip().lower() in ("y", "yes")
@@ -231,13 +275,13 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--only-good", action="store_true", help="only tasks you marked good")
     sub.add_parser("forget", help="delete all remembered tasks and training data")
     args = p.parse_args(argv)
-    cfg = settings.load()
     try:
+        if args.cmd == "setup":
+            return setup()
+        cfg = settings.load()
         if args.cmd in (None, "chat", "talk", "ask"):
             request = " ".join(args.request) if args.cmd == "ask" else ""
             return asyncio.run(chat(cfg, request, args.cmd == "talk"))
-        if args.cmd == "setup":
-            return setup(cfg)
         if args.cmd == "status":
             return status(cfg)
         if args.cmd in ("allow", "deny"):
@@ -252,11 +296,15 @@ def main(argv: list[str] | None = None) -> int:
                 new = new.lower() in ON
             elif isinstance(old, int):
                 new = int(new)
+            if args.key == "model":
+                agent.check_name(new)
+            if args.key == "max_turns" and not 1 <= new <= 50:
+                raise ValueError("Use a number from 1 to 50.")
             cfg[args.key] = new
             settings.save(cfg)
             print(f"{args.key} is now {args.value}.")
         elif args.cmd == "block":
-            cfg["blocked_sites"] = sorted({*cfg["blocked_sites"], args.site.lower()})
+            cfg["blocked_sites"] = sorted({*cfg["blocked_sites"], rules.site_name(args.site)})
             settings.save(cfg)
             print("Blocked: " + ", ".join(cfg["blocked_sites"]))
         elif args.cmd == "speech":
@@ -269,13 +317,16 @@ def main(argv: list[str] | None = None) -> int:
                 print("Nothing to export yet. Turn it on with: homewing allow save_training_data")
                 return 1
             print(f"{n['tasks']} tasks: {n['train']} examples in train.jsonl, {n['valid']} in valid.jsonl.")
+            if not n["valid"]:
+                print("Trainers want a few tasks in valid.jsonl too. Save at least two tasks, better fifty or more.")
             print("They hold the text of pages you visited. Check them before you share them.")
         elif args.cmd == "forget":
             for name in ("recipes.jsonl", "training.jsonl"):
                 (settings.home() / name).unlink(missing_ok=True)
             print("Forgotten.")
         return 0
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        print()
         return 130
     except Exception as exc:  # a person reads this, so no traceback
         print(f"homewing: {str(exc).splitlines()[0] if str(exc) else type(exc).__name__}", file=sys.stderr)

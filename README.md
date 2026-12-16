@@ -75,31 +75,32 @@ homewing talk
 2. Use Homewing, and type `good` after tasks that went well.
 3. Write the examples out: `homewing export my-data --only-good`
 
-You get `train.jsonl` and `valid.jsonl` in the common chat format that tools such as mlx-lm, Axolotl and Unsloth read. Each example is one step: everything the model saw, including the controls it could choose from, and what it wrote. Load your trained model into Ollama and select it with `homewing set model`.
+You get `train.jsonl` and `valid.jsonl` in the common chat format that tools such as mlx-lm, Axolotl and Unsloth read. Each example is one step: the text and controls the model saw, and what it wrote. Screenshots are not included. A few dozen tasks is the least that is worth training on. Once your trained model runs in Ollama, LM Studio or vLLM, select it with `homewing set model`.
 
 The files contain text from pages you visited, so check them before sharing.
 
 ## What works and what doesn't
 
-Measured on 16 December 2026 with `qwen3.5:4b` on one Apple silicon Mac, on live public websites:
+Measured on 16 December 2026 with `qwen3.5:4b` on a MacBook with an M1 Pro chip and 16 GB of memory, on live public websites:
 
 | Test | Result | Typical time |
 |---|---|---|
-| 11 tasks used during development | 11 of 11 | 9 s |
-| 10 new tasks, run once | 7 of 10 | 6 s |
+| 15 new tasks, run once | **11 of 15** | 9 s |
+| 37 tasks that were also used to improve Homewing | 33 of 37 | 8 s |
 
-The first set was also used for tuning, so the second number is the fairer one. Three more development tasks are left out because search engines and PyPI asked the hidden test browser to prove it was human.
+The first row is the one to expect. Tasks were looking up facts, reading lists, opening pages, filling in simple fields, YouTube and maps. Results vary a little from run to run. Searches of the open web are mostly left out, because search engines asked the test browser to prove it was human.
 
+- **Small models make mistakes.** It sometimes picks the wrong item from a list, or misjudges a comparison. Check answers that matter.
 - **Robot checks:** Homewing never answers them. It stops and asks you to do it in its window.
-- **Voice:** tested with generated audio and a stand-in for the speech model, not yet with a real microphone.
+- **Voice:** tested with computer-generated voices fed in as sound, from speech to finished answer, but not yet with a real microphone. It starts about 1.3 seconds after you stop talking, and can mishear names in a noisy room.
 - **Training:** the exported examples are tested for completeness, but nobody has trained a model on them yet.
 - **Only the browser.** It does not control other apps, and its window does not share your normal Chrome's sign-ins.
-- **Small models make mistakes.** It miscounted a list in our tests. Check answers that matter.
-- It mostly reads text and controls, so maps, drawings and video are hard for it. `homewing set see_screen on` adds screenshots, which is slower and little tested.
+- It reads text and controls, so drawings and video are hard for it. `homewing set see_screen on` adds screenshots, which is slower and little tested.
+- **Linux:** the automatic tests pass there, but nobody has used it there yet. Windows is untested.
 
 ## Safety
 
-Homewing never types passwords or card numbers. The rules are ordinary code in [rules.py](src/homewing/rules.py) and [agent.py](src/homewing/agent.py), so a web page cannot talk its way past them. They go by the names of controls, though, and a misleading site could still get a click you would not want. Don't leave it alone on accounts that matter. See [SECURITY.md](SECURITY.md).
+Homewing never types into password or card fields. It asks before steps that look hard to undo, showing exactly what it is about to press. The rules are ordinary code in [rules.py](src/homewing/rules.py) and [agent.py](src/homewing/agent.py), so a web page cannot talk its way past them. They go by the names of controls, though, and a misleading site could still get a click you would not want. Don't leave it alone on accounts that matter. See [SECURITY.md](SECURITY.md).
 
 ## Develop
 

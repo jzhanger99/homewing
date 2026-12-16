@@ -42,12 +42,23 @@ el => {
     .map(id => root.getElementById && root.getElementById(id)).filter(Boolean).map(n => n.textContent).join(' ');
   const img = el.querySelector && el.querySelector('img[alt],svg title,[aria-label]');
   const pressable = ['submit', 'button', 'reset', 'image'].includes(type);
+  // Many forms leave a control unnamed, with its name as plain text beside it.
+  const beside = () => {
+    const first = type === 'checkbox' || type === 'radio' ? ['nextSibling', 'previousSibling'] : ['previousSibling'];
+    for (const way of first)
+      for (let n = el[way], i = 0; n && i < 4; n = n[way], i++) {
+        if (n.nodeType === 1 && (n.matches('input,select,textarea,button,script,style') || n.querySelector('input,select,textarea'))) break;
+        const words = n.nodeType === 8 ? '' : clean(n.textContent);
+        if (words) return words.slice(0, 60);
+      }
+    return '';
+  };
   const label = clean(byId) || clean(el.getAttribute('aria-label')) ||
     (isInput ? clean(own(el.labels && el.labels[0])) : '') ||
     (isInput ? '' : clean(el.innerText)) || (pressable ? clean(el.value) || (type === 'submit' ? 'Submit' : '') : '') ||
     clean(el.getAttribute('placeholder')) || clean(el.getAttribute('title')) || clean(el.getAttribute('alt')) ||
     (img ? clean(img.getAttribute('alt') || img.getAttribute('aria-label') || img.textContent) : '') ||
-    clean(el.getAttribute('name'));
+    (isInput && !pressable ? beside() : '') || clean(el.getAttribute('name')) || (tag === 'a' && /^http/.test(el.href) ? clean(new URL(el.href).pathname).slice(0, 60) : '') || (tag === 'select' ? clean(el.options[0] && el.options[0].text) : '');
   const editable = el.isContentEditable || tag === 'textarea' || (tag === 'input' &&
     !['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'file', 'range', 'color'].includes(type));
   const auto = (el.getAttribute('autocomplete') || '').toLowerCase();
@@ -80,13 +91,15 @@ el => {
     (!label || /code|digit|pin|otp/i.test(label) && !/zip|post/i.test(label));
   return {
     role, label: label.slice(0, 120), also, near: near.slice(0, 80), entered, editable, secret: secret || digits,
+    hint: editable ? [el.getAttribute('name'), el.id, el.getAttribute('placeholder'), beside()].map(s => clean((s || '')
+      .replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]/g, ' ')).slice(0, 80)).join('|') : '',
     file: type === 'file', nav: !!el.closest('nav,header,footer,[role=navigation]'),
     select: tag === 'select' ? [...el.options].slice(0, 20).map(o => clean(o.text).slice(0, 60)) : null,
-    value: secret || digits || !isInput || pressable ? '' : tag === 'select' ?
+    value: secret || digits || !isInput || pressable || type === 'checkbox' || type === 'radio' ? '' : tag === 'select' ?
       clean(el.selectedOptions[0] && el.selectedOptions[0].text) : clean(el.value).slice(0, 80),
     checked: (type === 'checkbox' || type === 'radio') ? el.checked : el.getAttribute('aria-checked') === 'true',
     search: type === 'search' || role === 'searchbox' || !!el.closest('[role=search]') ||
-      (editable && (/\bsearch\b/i.test(label) || /^(q|query|search)$/i.test(el.getAttribute('name') || ''))),
+      (editable && (/\bsearch\b/i.test(label) || /^(q|query|search)$/i.test(label))),
     dialog: head ? clean(head.innerText).slice(0, 200) : '',
     sensitive_form: !!form && !!form.querySelector('input[type=password],[autocomplete*="cc-"]'),
     href: tag === 'a' ? el.href : '',
@@ -96,7 +109,10 @@ el => {
 
 TEXT = r"""
 full => {
-  const main = document.querySelector('main,article,[role=main]') || document.body;
+  // A list page has many articles, one for each card, so an article counts as the content only when it is alone.
+  const cards = document.querySelectorAll('article');
+  let main = document.querySelector('main,[role=main]') || (cards.length === 1 ? cards[0] : null) || document.body;
+  if (main && (main.innerText || '').trim().length < 200) main = document.body;
   if (!main) return '';
   if (full) return (main.innerText || '').replace(/\n{3,}/g, '\n\n').slice(0, 60000);
   const out = []; let size = 0;
@@ -113,5 +129,14 @@ full => {
     out.push(text); size += text.length;
   }
   return out.join('\n').slice(0, 1800);
+}
+"""
+
+# The control that really has the keyboard, looking into open shadow roots. An iframe is returned as it is.
+ACTIVE = r"""
+() => {
+  let el = document.activeElement;
+  while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+  return el;
 }
 """

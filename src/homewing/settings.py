@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from . import rules
+
 DEFAULTS: dict[str, Any] = {
     "model": "ollama:qwen3.5:4b",  # any Freefall provider spec; only local ones run unless allow_remote is on
     "allow_remote": False,
@@ -32,13 +34,20 @@ PERMISSIONS = {
 def home() -> Path:
     path = Path(os.environ.get("HOMEWING_HOME") or Path.home() / ".homewing")
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.chmod(0o700)
     return path
 
 
 def load() -> dict[str, Any]:
     path = home() / "config.json"
-    saved = json.loads(path.read_text()) if path.exists() else {}
-    cfg = {**DEFAULTS, **{k: v for k, v in saved.items() if k in DEFAULTS}}
+    try:
+        saved = dict(json.loads(path.read_text())) if path.exists() else {}
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"The settings file is damaged. Delete it and run: homewing setup ({path})") from exc
+    # A value of the wrong kind counts as not set.
+    cfg = {**DEFAULTS, **{k: v for k, v in saved.items() if k in DEFAULTS and type(v) is type(DEFAULTS[k])}}
+    cfg["max_turns"] = min(max(cfg["max_turns"], 1), 50)
+    cfg["blocked_sites"] = [rules.site_name(s) for s in cfg["blocked_sites"]]  # a bad entry stops here, not silently
     for key in (*PERMISSIONS, "allow_remote"):  # anything but a plain true is a no
         cfg[key] = cfg[key] is True
     return cfg
@@ -51,4 +60,5 @@ def save(cfg: dict[str, Any]) -> None:
 def write_private(path: Path, text: str, append: bool = False) -> None:
     flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
     with os.fdopen(os.open(path, flags, 0o600), "w", encoding="utf-8") as fh:
+        os.chmod(path, 0o600)  # also when the file was there before
         fh.write(text)

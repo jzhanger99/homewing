@@ -27,7 +27,7 @@ _ON = "|".join(sorted(SEARCH, key=len, reverse=True))
 _SITE = "|".join(sorted(map(re.escape, SITES), key=len, reverse=True))
 _POLITE = re.compile(r"^(?:(?:hey|ok|okay|please|can you|could you|would you|will you|now|just|homewing)[\s,]+)+|[\s,]+(?:please|for me)$", re.I)
 _SPLIT = re.compile(r"\s*(?:,\s*(?:and\s+)?(?:then\s+)?|\s+and then\s+|\s+then\s+|\s+and\s+)(?=(?:open|go|visit|search|look|find|tell|say|play|click|press|show|give|read|"
-                    r"what|who|when|where|how|which|check|see|add|type|write|change|turn|scroll|pick|choose|select|sort|get|let)\b)", re.I)  # fmt: skip
+                    r"what|who|when|where|how|which|check|see|add|type|write|change|turn|scroll|pick|choose|select|sort|get|let|delete|remove|buy|send|book|order|tick|fill|count|compare|sign|log|put|post|use|start|watch)\b)", re.I)  # fmt: skip
 FIRST_VIDEO = "first video"  # the press is worked out once the results are on show
 _ADDRESS = r"(?:https?://)?[\w-]+(?:\.[\w-]+)+(?::\d+)?(?:/\S*)?"
 NAV = {"go back": "press cmd+[", "back": "press cmd+[", "go forward": "press cmd+]", "reload": "press cmd+r", "refresh": "press cmd+r",

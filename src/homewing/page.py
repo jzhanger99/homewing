@@ -7,6 +7,10 @@ executor for command lines. Controls are acted on through the page itself, not b
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import functools
+import os
+import re
 import time
 from urllib.parse import urlsplit
 
@@ -18,7 +22,7 @@ from freefall.types import Frame
 
 from . import rules, settings
 from .instant import to_url
-from .page_scripts import COLLECT, DESCRIBE, TEXT
+from .page_scripts import ACTIVE, COLLECT, DESCRIBE, TEXT
 
 SIZE = (1280, 800)
 MAX_CONTROLS = 110
@@ -27,16 +31,36 @@ ROLES = {
     "checkbox": "AXCheckBox", "switch": "AXCheckBox", "radio": "AXRadioButton", "select": "AXPopUpButton",
     "combobox": "AXComboBox", "field": "AXTextField", "textbox": "AXTextField", "searchbox": "AXSearchField",
 }  # fmt: skip
+# The only keys there are. Letters would be typing, or shortcuts that some sites use to delete and archive.
 KEYS = {
-    "return": "Enter", "escape": "Escape", "tab": "Tab", "space": "Space", "up": "ArrowUp", "down": "ArrowDown",
-    "left": "ArrowLeft", "right": "ArrowRight", "pageup": "PageUp", "pagedown": "PageDown", "home": "Home",
-    "end": "End", "delete": "Backspace", "forwarddelete": "Delete", "cmd": "ControlOrMeta", "shift": "Shift",
-    "option": "Alt", "control": "Control",
+    "return": "Enter", "escape": "Escape", "tab": "Tab", "up": "ArrowUp", "down": "ArrowDown", "left": "ArrowLeft",
+    "right": "ArrowRight", "pageup": "PageUp", "pagedown": "PageDown", "home": "Home", "end": "End",
 }  # fmt: skip
+MOVES = {("cmd", "["): "go_back", ("cmd", "]"): "go_forward", ("cmd", "r"): "reload"}
 SIGNATURE = (
     "() => [location.href, document.readyState, document.getElementsByTagName('*').length,"
     " document.body ? document.body.innerText.length : 0].join(' ')"
 )
+
+
+@contextlib.contextmanager
+def own_process_group():
+    """Start Playwright's helper apart from the terminal, so that Ctrl+C stops the task and not the browser."""
+    real = asyncio.create_subprocess_exec
+    asyncio.create_subprocess_exec = functools.partial(real, start_new_session=True) if os.name == "posix" else real
+    try:
+        yield
+    finally:
+        asyncio.create_subprocess_exec = real
+
+
+def _reason(exc: Exception) -> str:
+    text = " ".join(str(exc).split("Call log:")[0].split())
+    if "ERR_NAME_NOT_RESOLVED" in text:
+        return "there is no such site, or it is blocked"
+    if "net::ERR" in text:
+        return "the site cannot be reached"
+    return re.sub(r"^\w+\.\w+: ", "", text)[:200]
 
 
 def tidy(info: dict) -> dict:
@@ -97,6 +121,8 @@ class Browser:
         self._pw = self._ctx = self._page = None
         self._handles: dict[int, tuple] = {}
         self._signature = ""
+        self.ask = None  # asks the user about a question the page put up: async (message) -> bool
+        self._refused = ""  # the page's question that was answered with no
         self._inflight: dict = {}
         self._count = 0
 
@@ -104,7 +130,9 @@ class Browser:
     async def start(self) -> None:
         from playwright.async_api import async_playwright
 
-        self._pw = await async_playwright().start()
+        with own_process_group():
+            self._pw = await async_playwright().start()
+        blocked = ", ".join(f"MAP {s} ~NOTFOUND, MAP *.{s} ~NOTFOUND" for s in self.cfg["blocked_sites"])
         channel = self.cfg["channel"]
         try:
             self._ctx = await self._pw.chromium.launch_persistent_context(
@@ -114,24 +142,49 @@ class Browser:
                 chromium_sandbox=True,  # Playwright turns Chrome's sandbox off by default
                 viewport={"width": SIZE[0], "height": SIZE[1]},
                 accept_downloads=False,
+                handle_sigint=False,
+                # Chrome itself cannot find a blocked site, whatever leads there: redirects, frames and scripts included.
+                args=[f"--host-resolver-rules={blocked}"] if blocked else [],
             )
-        except BaseException:
+        except BaseException as exc:
             await self.close()
+            said = str(exc).lower()
+            if "already in use" in said or "processsingleton" in said or "existing browser session" in said:
+                raise RuntimeError("Homewing is already open. Close the other one first.") from exc
+            if "is not found" in said or "executable doesn't exist" in said:
+                raise RuntimeError("Google Chrome was not found. Install it, or use Chromium: playwright install chromium, then homewing set channel chromium") from exc
             raise
         self._ctx.set_default_timeout(6000)
         self._ctx.on("page", self._use)
+        self._ctx.on("close", lambda _: setattr(self, "_ctx", None))
         self._use(self._ctx.pages[0] if self._ctx.pages else await self._ctx.new_page())
         await self._ctx.route("**/*", self._guard)
 
     def _use(self, page) -> None:
         self._page = page
         page.on("request", self._began)
+        page.on("dialog", self._dialog)
         page.on("requestfinished", lambda r: self._inflight.pop(r, None))
         page.on("requestfailed", lambda r: self._inflight.pop(r, None))
         page.on("close", lambda _: setattr(self, "_page", None) if self._page is page else None)
 
+    @property
+    def open(self) -> bool:
+        return self._ctx is not None
+
+    async def _dialog(self, dialog) -> None:
+        """A site's own "Are you sure?" box. The user answers it, not the model."""
+        message = " ".join(rules.clean(dialog.message, 300).split())
+        yes = dialog.type in ("alert", "beforeunload")
+        if dialog.type == "confirm" and self.ask:
+            yes = await self.ask(message)
+        if not yes:
+            self._refused = f'the page asked "{message}" and the answer was no'
+        with contextlib.suppress(Exception):
+            await (dialog.accept() if yes else dialog.dismiss())
+
     async def _guard(self, route) -> None:
-        """Blocked sites stay blocked however a page gets there: links, redirects and scripts included."""
+        """Refuse addresses that may not be opened. Redirects do not pass here: Chrome and observe() stop those."""
         request = route.request
         if request.is_navigation_request():
             try:
@@ -190,6 +243,11 @@ class Browser:
     async def observe(self, full: bool = False) -> Frame:
         """Read the page: a frame, its numbered controls and its text."""
         page = await self.page()
+        try:
+            if page.url.startswith("http"):
+                rules.check_url(page.url, self.cfg["blocked_sites"])
+        except rules.Refused:
+            await page.goto("about:blank")  # a redirect led here: leave without reading anything
         infos, handles, sizes = [], [], []
         for frame in page.frames[:6]:
             try:
@@ -209,9 +267,16 @@ class Browser:
                         dx, dy = box["x"], box["y"]
             except Exception:  # blocked, or it went away while loading
                 continue
+            links: dict[str, str] = {}  # a card often links its picture and its title to the same place: list one
             for i, row in enumerate(rows):
                 if row and len(infos) < MAX_CONTROLS:
                     info, box = tidy(row[0]), row[1]
+                    info["site"] = urlsplit(frame.url).hostname or ""
+                    if info["role"] == "link" and info["label"]:
+                        name, before = info["label"].rstrip(".… "), links.get(info["href"])
+                        if before and before.startswith(name):
+                            continue
+                        links[info["href"]] = info["label"]
                     x, y = max(0, box["x"] + dx), max(0, box["y"] + dy)
                     w, h = min(box["w"], SIZE[0] - x), min(box["h"], SIZE[1] - y)
                     if w >= 2 and h >= 2:
@@ -276,17 +341,19 @@ class Browser:
     async def execute(self, cmd, frame: Frame | None) -> ExecResult:
         """Run one approved command line, then look at the page again."""
         res = ExecResult(cmd)
-        acts = cmd.verb in {"el_press", "el_type", "el_focus", "click", "double", "scroll", "press", "type", "open", "wait"}
+        acts = cmd.verb in {"el_press", "el_type", "el_focus", "scroll", "press", "type", "open", "wait"}
         try:
             if acts:
                 self._inflight.clear()
+                self._refused = ""
                 await self._act(cmd)
-            elif cmd.verb in {"move", "drag", "hold", "release", "copy"}:
-                res.error = f"{cmd.verb} does not work in the browser"
+                res.error = self._refused or None
+            elif cmd.verb in {"click", "double", "move", "drag", "hold", "release", "copy"}:
+                res.error = "that does not work here. Use: press #N"
         except rules.Refused as exc:
             res.error = str(exc)
         except Exception as exc:
-            res.error = "it did not react. Something may cover it, so try another control" if "Timeout" in str(exc) else " ".join(str(exc).split("Call log:")[0].split())[:200] or type(exc).__name__
+            res.error = "it did not react. Something may cover it, so try another control" if "Timeout" in str(exc) else _reason(exc) or type(exc).__name__
         res.posted_t = self.clock.now()
         res.injected = acts and res.error is None
         if acts:
@@ -298,13 +365,7 @@ class Browser:
         """The control a line names, if it is still the one the model saw."""
         table, n = self.elements.latest, cmd.args["el"]
         if table is None or table.table != cmd.args.get("table"):
-            # An earlier line of this turn changed the page. Follow the control only if it is clearly the same one.
-            same = [m for m, el in (table.elements.items() if table else ())
-                    if (el["role"], el.get("title"), el.get("dialog"))
-                    == tuple(cmd.args["element"].get(k) for k in ("role", "title", "dialog"))]  # fmt: skip
-            if len(same) != 1:
-                raise rules.Refused("the page changed, so that control is no longer the same. Use the new list")
-            n = same[0]
+            raise rules.Refused("the page changed, so that control is no longer the same. Use the new list")
         found, i = self._handles[n]
         handle = (await found.evaluate_handle("(a, i) => a[i]", i)).as_element()
         info = await handle.evaluate(DESCRIBE) if handle else None
@@ -329,7 +390,8 @@ class Browser:
             elif info["select"]:
                 raise rules.Refused(f'this is a menu. Choose an option with: type #{a["el"]} "option"')
             else:
-                await handle.click(timeout=4000)
+                await handle.click(trial=True, timeout=4000)
+                await handle.click(timeout=120000)  # the page may put up a question that the user has to answer
         elif cmd.verb == "el_type":
             handle, info = await self._live(cmd)
             if info.get("secret"):
@@ -343,31 +405,45 @@ class Browser:
                 await handle.select_option(label=options[0])
             elif not info.get("editable"):
                 raise rules.Refused(f'this is a {info["role"]}, not a field. To use it: press #{a["el"]}. To tell the user something: answer "..."')
+            elif rules.has_card(a["text"]):
+                raise rules.Refused("Homewing never types card numbers. The user does that")
             else:
                 await handle.fill(a["text"])
                 await handle.focus()
-        elif cmd.verb in ("click", "double"):
-            count = 2 if cmd.verb == "double" else a.get("count", 1)
-            await page.mouse.click(a["x"], a["y"], button=a.get("button", "left"), click_count=count)
         elif cmd.verb == "scroll":
             await page.mouse.move(a["x"], a["y"])
             await page.mouse.wheel(a["dx"], a["dy"])
         elif cmd.verb == "type":
+            await self._may_type(page, a["text"])
             await page.keyboard.insert_text(a["text"])
         elif cmd.verb == "press":
-            keys = set(a["keys"])
-            if keys == {"cmd", "["}:
-                await page.go_back(wait_until="domcontentloaded", timeout=10000)
-            elif keys == {"cmd", "]"}:
-                await page.go_forward(wait_until="domcontentloaded", timeout=10000)
-            elif keys == {"cmd", "r"}:
-                await page.reload(wait_until="domcontentloaded", timeout=15000)
-            elif keys == {"cmd", "l"}:
-                raise rules.Refused('there is no address bar here. Use: open "address"')
+            keys = tuple(a["keys"])
+            if keys in MOVES:
+                await getattr(page, MOVES[keys])(wait_until="domcontentloaded", timeout=12000)
+            elif len(keys) == 1 and keys[0] in KEYS:
+                await page.keyboard.press(KEYS[keys[0]])
             else:
-                await page.keyboard.press("+".join(KEYS.get(k, k) for k in a["keys"]))
+                raise rules.Refused('that key is not available. To write text: type #N "text". To go somewhere: open "address"')
         elif cmd.verb == "wait":
             await asyncio.sleep(min(a["ms"], 5000) / 1000)
+
+    async def _may_type(self, page, text: str) -> None:
+        """Look at the field that really has the keyboard, at the last moment, wherever it is on the page."""
+        frame = page.main_frame
+        for _ in range(8):
+            handle = (await frame.evaluate_handle(ACTIVE)).as_element()
+            inner = await handle.content_frame() if handle else None
+            if inner is None:
+                break
+            frame = inner
+        info = await handle.evaluate(DESCRIBE) if handle else None
+        if not info or not info.get("editable"):
+            raise rules.Refused('no field is in use. Name it: type #N "text"')
+        if tidy(info).get("secret"):
+            raise rules.Refused("this is a private field. The user has to fill it in")
+        there = await handle.evaluate("el => String(el.value ?? el.innerText ?? '')")
+        if rules.has_card(there + text) or rules.has_card(text + there):
+            raise rules.Refused("Homewing never types card numbers. The user does that")
 
     def describe(self, n: int) -> dict:
         """What identifies a control from one visit to the next (task memory)."""

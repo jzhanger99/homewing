@@ -7,9 +7,12 @@ remembered steps, training examples), Gate adds the browser's rules, and Agent c
 
 from __future__ import annotations
 
+import asyncio
+import json
 import re
 import time
-from dataclasses import dataclass, field
+import urllib.request
+from dataclasses import dataclass, field, replace
 
 from freefall.brain.loop import Brain, BrainConfig
 from freefall.clock import SessionClock
@@ -20,7 +23,7 @@ from freefall.providers import get_provider
 from freefall.providers.base import Message
 from freefall.safety.gate import FOCUS_KEYS, TEXT_VERBS, SafetyGate, Verdict
 from freefall.safety.killswitch import KillSwitch
-from urllib.parse import urlsplit
+from urllib.parse import unquote_plus, urlsplit
 
 from . import instant, learn, rules
 from .page import Browser
@@ -29,9 +32,9 @@ PROMPT = """You are Homewing. You use a web browser for the user by writing comm
 
 Reply with command lines only: one per line, no other words.
 
-press #N              press control N (a link, button, tab or checkbox)
+press #N "name"       press control N (a link, button, tab or checkbox), with its name copied from the list
 type #N "text"        replace the text in field N, or choose an option in menu N
-press return          submit the field you just typed into
+press return          submit the field you just typed into, for a search or when the user wants it sent
 press pagedown        show more controls further down (also: press pageup, press escape, press tab)
 open "address"        open a web address, or search the web: open "best pizza in Chicago"
 press cmd+[           go back
@@ -54,6 +57,14 @@ QUESTION = re.compile(r"\b(what|what's|who|whose|when|where|which|why|how|tell m
 # Fields that look something up. Enter there loads results, and sends nothing to anyone.
 _LOOKUP = re.compile(r"\b(search|find|look ?up|filter|destination|starting point)\b", re.I)
 to_url = instant.to_url
+# Lines a page could use to pass its own words off as the user's or Homewing's. See Mind.prompt.
+_SECTION = re.compile(
+    r"(?im)^[\s|>]*(?=(?:earlier )?the user (?:asked|said|wants)|you answered|pages you read|page:|address:|controls:|text:|"
+    r"done so far|your notes|problem:|if (?:the text above|everything the user)|system:|homewing:)")
+_SEND = re.compile(r"\b(send|submit|post|reply|search|find|look up|sign|log|save|book|order|enter key|press|answer|ask|message|"
+                   r"comment|publish|register|apply|subscribe|filter|translate|convert|calculate)\b", re.I)  # fmt: skip
+_FILL = re.compile(r"\b(type|fill|put|write|enter)\b", re.I)
+_TYPED = {"AXTextField", "AXSearchField", "AXComboBox"}
 ROBOT = "This site wants proof that you are human. Please do that in the Homewing window, then ask again."
 _WORD = re.compile(r"[^\W_]{3,}")
 _CITATION = re.compile(r"\b(ISBN|ISSN|doi|Retrieved|Archived from|ProQuest|JSTOR|OCLC)\b")
@@ -120,6 +131,7 @@ class Mind:
         self.finish = False  # the known steps are the whole task
         self.known = False  # this turn was written here, not by the model
         self.used_plan = False
+        self.mismatch = ""  # why a line was dropped before the engine saw it
         self.turns: list[dict] = []  # {"messages": [...], "clean": bool}
         self.seconds: list[float] = []
 
@@ -141,9 +153,9 @@ class Mind:
         for asked, answered in self.history[-2:]:
             out.append(f"Earlier the user asked: {asked[:200]}\nYou answered: {answered[:300]}")
         if brain.trail:
-            out.append("Pages you read before:\n" + "\n".join(text for _, text in brain.trail))
+            out.append("Pages you read before:\n" + "\n".join(_SECTION.sub("> ", text) for _, text in brain.trail))
         out.append(f"Page: {b.title}\nAddress: {b.url[:200]}\n\nControls:\n" + ("\n".join(controls) or "(none)"))
-        out.append("Text:\n" + (relevant(b.text, self.request, 4000) or "(none)"))
+        out.append("Text:\n" + (_SECTION.sub("> ", relevant(b.text, self.request, 4000)) or "(none)"))
         out.append(f"The user asked: {self.request}")
         if brain.done_so_far:
             out.append("Done so far: " + "; ".join(brain.done_so_far[-8:]))
@@ -155,7 +167,6 @@ class Mind:
             out.append('If the text above has the answer, write it now: answer "...". If not, write the next command lines.')
         else:
             out.append('If everything the user asked is done, write: done "...". If not, write the next command lines.')
-        # A page must not be able to fake the sections above.
         return [Message("system", PROMPT), Message("user", "\n\n".join(out))]
 
     async def stream(self, messages, *, images=(), tools=(), max_tokens=600):
@@ -181,18 +192,28 @@ class Mind:
             line += chunk
             while "\n" in line:
                 one, _, line = line.partition("\n")
-                reply.append(self._repair(one) + "\n")
-                yield reply[-1]
+                one = self._repair(one)
+                reply.append(self._named(one) + "\n")
+                yield one + "\n"
         if line.strip():
-            reply.append(self._repair(line) + "\n")
-            yield reply[-1]
+            line = self._repair(line)
+            reply.append(self._named(line) + "\n")
+            yield line + "\n"
         self.seconds.append(time.monotonic() - started)
         chat = [{"role": m.role, "content": m.content} for m in ask]
         self.turns.append({"messages": [*chat, {"role": "assistant", "content": "".join(reply).strip()}], "clean": True})
 
+    def _named(self, line: str) -> str:
+        """The line as the model should have written it, for the training data."""
+        m = re.fullmatch(r"press #(\d+)", line)
+        info = self.browser.elements.latest.infos.get(int(m[1])) if m else None
+        return f"{line} {quote(info['label'])}" if info else line
+
     def _repair(self, line: str) -> str:
-        """Fix two slips of small models that are plain from the line itself: naming the control after its number, and
-        "typing" a button's own name into it. A name that belongs to another control moves the press to that one."""
+        """Turn `press #12 "Poetry"` into the engine's `press #12`, using the name to check the number.
+
+        Small models copy a name more reliably than a number, so a name that belongs to another control wins, and one
+        that fits nothing is not pressed at all. "Typing" a link's name is taken as pressing that link."""
         if m := re.fullmatch(r'\s*type\s+(".*")\s+(?:in|into|in field)\s+#(\d+)\s*', line):
             line = f"type #{m[2]} {m[1]}"
         elif m := re.fullmatch(r"\s*(?:press|click)\s+#(\d+)\s+(?:return|enter|left)\s*", line):
@@ -203,11 +224,20 @@ class Mind:
         infos = self.browser.elements.latest.infos
         n, name = int(m[2]), " ".join(m[3].lower().split())
         info = infos.get(n)
-        if m[1] == "type" and (not info or info.get("editable") or info["select"] or info["label"].lower() != name):
+        if m[1] == "type" and info and info["role"] in ("checkbox", "radio", "switch"):
+            return f"press #{n}"
+        label = " ".join(info["label"].lower().split()) if info else ""
+        if m[1] == "type" and (not info or info.get("editable") or info["select"]):
             return line
-        if info and name and info["label"].lower() != name:
-            same = [k for k, i in infos.items() if i["label"].lower() == name]
-            n = same[0] if len(same) == 1 else n
+        if name and label != name:
+            same = [k for k, i in infos.items() if " ".join(i["label"].lower().split()) == name]
+            if len(same) == 1:
+                n = same[0]
+            elif m[1] == "type":
+                return line
+            elif not label or not (name.rstrip(".… ") in label or label in name):
+                self.mismatch = f'control {n} is not called {quote(m[3][:60])}. Copy a number and its name from the list'
+                return ""
         return f"press #{n}"
 
     async def _remembered(self) -> str:
@@ -231,8 +261,9 @@ class Mind:
 class Gate(SafetyGate):
     """Freefall's gate with the rules that need to know the page."""
 
-    def __init__(self, browser: Browser, request: str, **kw):
+    def __init__(self, browser: Browser, request: str, seen=lambda: "", **kw):
         super().__init__(LocalDecider(), live=True, **kw)
+        self.seen = seen  # everything read in this task
         self.browser, self.request = browser, request
         self._warned: set[str] = set()
 
@@ -250,7 +281,7 @@ class Gate(SafetyGate):
                 url = rules.check_url(to_url(a["text"]), b.cfg["blocked_sites"])
             except rules.Refused as exc:
                 return Verdict("deny", str(exc))
-            why = rules.url_risk(url)
+            why = rules.url_risk(url) or self._leaks(url)
             return Verdict("confirm", why) if why else Verdict("allow")
         table = b.elements.latest
         el = a.get("element")
@@ -261,15 +292,19 @@ class Gate(SafetyGate):
                 return Verdict("deny", "Homewing never types card numbers. The user does that")
             if any(rules.is_secret(i) for i in [info, self._info(b.focus)] if i):
                 return Verdict("deny", "this is a private field. The user fills it in")
+            if info and info["select"] and (word := rules.short_risk(a["text"])):
+                return Verdict("confirm", f'it may be hard to undo ("{word}")')
             if info and (info["select"] or info.get("editable")):
                 return self.rule_check(cmd, held) or Verdict("allow")
         why = ""
-        if cmd.verb in ("el_press", "click", "double"):
-            hit = info or (others[0] if others else None)
+        if cmd.verb == "el_press":
+            hit = info
             if hit is None:
                 why = "Homewing cannot tell what is there"
             elif not hit.get("editable") and not hit["select"]:
                 why = rules.click_risk(self._as_judged(hit), b.money)
+                if not why and hit["role"] == "link":
+                    why = self._private(hit.get("href", ""))
                 if not why and hit["role"] == "link" and self._plain_link(hit):
                     return Verdict("allow")
         elif cmd.verb == "press" and set(a["keys"]) & FOCUS_KEYS:
@@ -290,6 +325,25 @@ class Gate(SafetyGate):
             return Verdict("confirm", why)
         return await super().assess(cmd, frame, context, under, targets, held, allow_fast)
 
+    def _private(self, url: str) -> str:
+        host = urlsplit(url).hostname or ""
+        new = host and host != self.browser.site and host not in self.request.lower()
+        return "it is an address on your own network" if new and rules.is_local(host) else ""
+
+    def _leaks(self, url: str) -> str:
+        """A page can talk the model into opening an address that carries words from another page to a stranger."""
+        if why := self._private(url):
+            return why
+        parts = urlsplit(url)
+        host = (parts.hostname or "").removeprefix("www.")
+        known = {urlsplit("https://" + s).hostname for s in instant.SITES.values()} | {"duckduckgo.com"}
+        if host in known or host in self.request.lower() or host == self.browser.site.removeprefix("www."):
+            return ""
+        carried = {w.lower() for w in re.findall(r"[^\W_]{4,}", unquote_plus(f"{parts.path} {parts.query}"))}
+        carried -= {w.lower() for w in _WORD.findall(self.request)}
+        read = {w.lower() for w in _WORD.findall(self.seen())}
+        return "the address carries words from a page you read to another site" if len(carried & read) > 3 else ""
+
     def _plain_link(self, info: dict) -> bool:
         """A link that only loads another page. One that points at this same page runs a script instead."""
         href = info.get("href", "")
@@ -304,7 +358,7 @@ class Gate(SafetyGate):
         word = re.search(r'hard to undo \("(.+?)"\)', v.reason or "")
         if v.action == "confirm" and word:
             el = cmd.args.get("element") or {}
-            said = {w.lower()[:5] for w in _WORD.findall(self.request)}
+            said = {w.lower()[:5] for w in _WORD.findall(self.request) if w.lower() not in _STOP}
             label = f"{el.get('title', '')} {word[1]}"
             if not said & {w.lower()[:5] for w in _WORD.findall(label)} and label not in self._warned:
                 self._warned.add(label)
@@ -337,8 +391,10 @@ class Agent(Brain):
         self.steps: list[dict] = []  # for task memory
         self.declined = self.unconfirmed = False
         self._drop = ""  # why the rest of this turn no longer makes sense
-        self._moved = False
+        self._moved = self._ran = False
+        self._read_at = ""  # the address the model saw when it wrote this reply
         self._warned: set[str] = set()
+        self._ticked: set[tuple[str, str]] = set()  # boxes already pressed, because a second press undoes the first
         self._page: tuple[str, str, str] | None = None
         self.trail: list[tuple[str, str]] = []  # (address, what mattered there)
 
@@ -348,9 +404,13 @@ class Agent(Brain):
             self.killswitch.trigger(ROBOT)
             return 0, True
         self._leave_trail()
+        if self.provider.mismatch:
+            self.feedback.append("rejected: " + self.provider.mismatch)
+            self.provider.mismatch = ""
         if self.provider.turns and any(n.startswith(("rejected", "Your last reply")) for n in self.feedback):
             self.provider.turns[-1]["clean"] = False  # never teach a reply that could not run
-        self.news, self._drop, self._moved = list(self.feedback), "", False
+        self.news, self._drop, self._moved, self._ran = list(self.feedback), "", False, False
+        self._read_at = b.url
         return await super()._turn(turn)
 
     def _leave_trail(self) -> None:
@@ -387,8 +447,8 @@ class Agent(Brain):
 
     def _doubt(self, cmd) -> bool:
         """True when an answer or a "done" should not be believed yet."""
-        if self.provider.known:
-            return False
+        if self.provider.known:  # "Done." after an instant step counts only if the step really ran
+            return cmd.verb == "done" and not self._ran
         text = cmd.args.get("text", "")
         if self._moved:
             self.feedback.append("The page changed after you acted. Read the new page first, then finish.")
@@ -407,6 +467,13 @@ class Agent(Brain):
             self.unconfirmed = True
         return False
 
+    def _skip(self, cmd, assessment, why: str) -> None:
+        """Leave out a line that would do nothing useful, without spoiling the rest of the turn."""
+        self._not_run(cmd)
+        if assessment is not None:
+            assessment.cancel()
+        self.feedback.append(why)
+
     async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None) -> None:
         b = self.executor
         ends = cmd.verb in ("done", "answer", "el_answer")
@@ -415,8 +482,52 @@ class Agent(Brain):
             if assessment is not None:
                 assessment.cancel()
             return
+        if cmd.verb in ("el_press", "el_type", "el_focus") and b.elements.latest.table != cmd.args.get("table"):
+            # An earlier line of this reply changed the page. Follow the control only if it is clearly the same one,
+            # and judge it again there: "Continue" may now be the button that places an order.
+            def same(el):
+                return tuple(el.get(k) for k in ("role", "title", "dialog"))
+
+            table = b.elements.latest
+            hits = [n for n, el in table.elements.items() if same(el) == same(cmd.args["element"])]
+            if len(hits) != 1 or b.url != self._read_at:
+                self._drop = "the page changed"
+                self._skip(cmd, assessment, f"{self._words(cmd)} was skipped: the page changed first. Use the new list.")
+                return
+            cmd = replace(cmd, args={**cmd.args, "el": hits[0], "table": table.table, "element": table.elements[hits[0]]})
+        if assessment is not None:
+            assessment.cancel()  # it judged the page as it was when the line was written
+            assessment = None
+        if cmd.verb == "el_type" and b.elements.latest.table == cmd.args.get("table"):
+            info = b.elements.latest.infos[cmd.args["el"]]
+            if info["value"] and info["value"].lower() == cmd.args["text"].strip().lower() and info["select"]:
+                self._skip(cmd, None, f'{quote(info["label"][:60])} is already set to {quote(info["value"])}. If that is what the user wants, write done.')
+                return
+        returns = cmd.verb == "press" and list(cmd.args["keys"]) == ["return"]
+        if returns and b.focus and _FILL.search(self.task) and not _SEND.search(self.task) and not QUESTION.search(self.task):
+            self._skip(cmd, None, "press return was skipped: the user asked to fill this in, not to send it. If it is filled in, write done.")
+            return
+        if returns and not (b.focus and b.focus["role"] in _TYPED):
+            # Models add this out of habit. With no field in use there is nothing to submit, so it is skipped, not refused.
+            self._skip(cmd, assessment, "press return was skipped: it only submits a field you just typed into. It is not needed here.")
+            return
+        if cmd.verb == "el_press" and b.elements.latest.table == cmd.args.get("table"):
+            info = b.elements.latest.infos[cmd.args["el"]]
+            name = quote(info["label"][:60])
+            if info["select"]:
+                self._skip(cmd, assessment, f'{name} is a menu, now set to {quote(info["value"])}. If that is what the user wants, write done. '
+                           f'To change it: type #{cmd.args["el"]} "option"')  # fmt: skip
+                return
+            if info["role"] in ("checkbox", "switch", "radio") and (info["label"], b.url) in self._ticked:
+                self._skip(cmd, assessment, f'{name} is {"on" if info["checked"] else "off"} now, as you set it. If that is what the user wants, write done.')
+                return
+            if info["role"] in ("checkbox", "switch", "radio"):
+                self._ticked.add((info["label"], b.url))
         step = self._as_step(cmd, b)
         where = b.url
+        # Judge the line against the page and the focused field as they are now, after the lines before it.
+        plan = {"targets": [b.focus] if b.focus and (returns or cmd.verb == "type") else [], "held": frozenset()}
+        assessment = asyncio.ensure_future(self.gate.assess(cmd, frame, f"Task: {self.task}", **plan))
         before, count = b.ring.changes, len(self.timings)
         await super()._dispatch(cmd, timing, frame, assessment, plan)
         ran = len(self.timings) > count and timing.extra.get("verdict") == "allow" and not timing.extra.get("error")
@@ -430,6 +541,7 @@ class Agent(Brain):
         if cmd.verb in MUTATING:
             self._leave_trail()
             if ran:
+                self._ran = True
                 self.steps.append(step)
                 self._moved = self._moved or b.ring.changes > before
             went = f" -> {b.url[:80]}" if b.url != where else ""
@@ -442,7 +554,10 @@ class Agent(Brain):
         if not el:
             return cmd.as_written[:120]
         name = quote((el.get("title") or "")[:60])
-        return f"type {quote(cmd.args['text'][:60])} into {name}" if cmd.verb == "el_type" else f"press {name}"
+        if cmd.verb != "el_type":
+            return f"press {name}"
+        menu = el.get("role") == "AXPopUpButton"
+        return f"choose {quote(cmd.args['text'][:60])} in {name}" if menu else f"type {quote(cmd.args['text'][:60])} into {name}"
 
     @staticmethod
     def _as_step(cmd, b: Browser) -> dict:
@@ -459,14 +574,61 @@ class Agent(Brain):
         return {"do": "other"}
 
 
+LOCAL = ("ollama", "lmstudio", "vllm", "openai-compatible")
+
+
+def check_name(model: str) -> tuple[str, str]:
+    vendor, _, name = model.partition(":")
+    if not name or "." in vendor:  # "qwen3.5:4b" was meant as "ollama:qwen3.5:4b"
+        raise ValueError(f"Say where the model runs, such as: homewing set model ollama:{model}")
+    return vendor, name
+
+
 def get_model(cfg: dict):
     """The planner model. Only one on this computer, unless the user allowed others."""
+    vendor, name = check_name(cfg["model"])
     config = Config(provider=cfg["model"])
-    vendor = cfg["model"].split(":")[0]
-    address = config.base_url_unchecked(vendor)
-    if not cfg["allow_remote"] and not (address and _is_loopback(urlsplit(address).hostname)):
-        raise PermissionError(f"{cfg['model']} is not on this computer. To allow it: homewing set allow_remote on")
+    if not cfg["allow_remote"]:
+        address = config.base_url_unchecked(vendor) if vendor in LOCAL else ""
+        here = address and _is_loopback(urlsplit(address).hostname)
+        if not here or vendor == "ollama" and _runs_elsewhere(address, name):
+            raise PermissionError(f"{cfg['model']} does not run on this computer. To allow that: homewing set allow_remote on")
     return get_provider(cfg["model"], config)
+
+
+def _runs_elsewhere(address: str, name: str) -> bool:
+    """Ollama also offers models that it passes on to its own servers."""
+    if re.search(r"[:-]cloud$", name, re.I):
+        return True
+    ask = urllib.request.Request(address.removesuffix("/v1") + "/api/show", json.dumps({"model": name}).encode())
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(ask, timeout=5) as reply:
+            about = json.load(reply)
+    except (OSError, ValueError):
+        return False  # not installed or not running, so nothing can be sent either
+    return bool(about.get("remote_host") or about.get("remote_model"))
+
+
+def describe(cmd, browser: Browser) -> str:
+    """What an approval says. Long names keep their end, because that is where a page could hide something."""
+    def short(text: str, n: int = 60) -> str:
+        text = " ".join(rules.clean(text).split())
+        return text if len(text) <= 2 * n else f"{text[:n]} … {text[-n:]}"
+
+    table = browser.elements.latest
+    info = table.infos.get(cmd.args.get("el")) if table.table == cmd.args.get("table") else None
+    if info is None:
+        return f"{short(cmd.as_written, 120)} on {browser.site or 'this page'}"
+    names = [info["label"], *(a for a in info["also"] if a != info["label"] and a not in info["label"])]
+    out = f'{"choose" if info["select"] else "press"} {quote(short(max(names, key=len)))}'
+    if info["select"]:
+        out = f'choose {quote(short(cmd.args["text"]))} in {quote(short(info["label"]))}'
+    out += f" on {info['site'] or browser.site or 'this page'}"
+    if info["near"] and info["near"] != info["label"]:
+        out += f"\n    next to: {short(info['near'])}"
+    for name, value, private in info.get("entered") or []:
+        out += f"\n    {short(name, 20)}: {'(private)' if private or rules.SECRET_FIELD.search(name) else short(value)}"
+    return out
 
 
 async def run(request: str, browser: Browser, cfg: dict, model, *, confirm, show=lambda line: None, history=(), killswitch=None) -> Outcome:  # fmt: skip
@@ -486,13 +648,20 @@ async def run(request: str, browser: Browser, cfg: dict, model, *, confirm, show
     known = len(mind.lines) + len(mind.plan)
 
     async def ask(cmd, verdict) -> bool:
-        ok = await confirm(f"{Agent._words(cmd)} on {browser.site or 'this page'}", verdict.reason)
+        ok = await confirm(describe(cmd, browser), verdict.reason)
         brain.declined = not ok
         return ok
 
+    async def answer(message: str) -> bool:
+        ok = await confirm(f'answer OK to the question "{message}" on {browser.site}', "the page is asking")
+        brain.declined = brain.declined or not ok
+        return ok
+
+    browser.ask = answer
+
     brain = Agent(
         provider=mind, decider=None, ring=browser.ring, executor=browser, elements=browser.elements,
-        gate=Gate(browser, request, confirm=ask), clock=browser.clock, killswitch=kill,
+        gate=Gate(browser, request, seen=lambda: brain.seen, confirm=ask), clock=browser.clock, killswitch=kill,
         printer=lambda msg: show(msg) if msg.startswith("cmd ") else None,
         config=BrainConfig(
             max_turns=cfg["max_turns"] + known, max_seconds=240, max_tokens=400, dry_run=False, verify_done=False,

