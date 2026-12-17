@@ -87,27 +87,41 @@ _ASKS = re.compile(r"^(?:(?:tell me|find out|check|do you know|i want to know|sh
                    r"|(?:the )?(?:weather|forecast|news|score)\b)(?! about\b)", re.I)  # fmt: skip
 # Words that point at the open page, at what was said before, or at the user.
 _POINTS = re.compile(r"\b(?:this|that|here|there|it|its|these|those|them|they|their|he|she|him|his|her|page|site|website|tab|my|mine|i|me|you|your|we|our|listed|above|below)\b", re.I)
-_TOPIC = re.compile(r"\b(?:weather|forecast|temperature|news|score|stock|exchange rate|population|capital of|president of|time is it in|time in)\b", re.I)
+_TOPIC = re.compile(r"\b(?:weather|forecast|temperature|news|score|stock price|exchange rate|population|capital of|president of|time is it in|time in)\b", re.I)
 _NAME = re.compile(r"\b[A-Z0-9][\w'’.-]*(?: (?:(?:of|the|de|la|van|von|and) )?[A-Z0-9][\w'’.-]*)*")
+_DATES = r"(?:mon|tues|wednes|thurs|fri|satur|sun)days?|january|february|march|april|may|june|july|august|september|october|november|december"
+_NO_NAME = re.compile(rf"[\d\W]*(?:[ap]\.?m|{_DATES})?[\d\W]*|[A-Z]{{2,4}}", re.I)
+_PLACE = rf"(?:the )?(?!(?:{_DATES}|celsius|fahrenheit)\b)(?-i:[A-Z])[\w'’.-]*"
+# Questions about the world at large, which mean the same whatever page is open. Nothing in them is about the user.
+_PUBLIC = re.compile(
+    rf"\b(?:weather|forecast|temperature)\b.{{0,25}}? (?:in|for) {_PLACE}|\btime is it in {_PLACE}"
+    rf"|^who (?:wrote|directed|painted|composed|invented|discovered) {_PLACE}"
+    rf"|\b(?:capital|population|president|prime minister|ceo) of {_PLACE}|^what(?:'s| is) the (?:latest )?news (?:about|on) (?-i:[A-Z]{{3,}})\b|^who won the {_PLACE}.* (?:in|of) \d{{4}}$|^how (?:high|tall|deep|long|old|far) is {_PLACE}", re.I)  # fmt: skip
+_PRIVATE = re.compile(r"\b(?:e-?mails?|mails?|inbox|messages?|repl(?:y|ied)|said|say|wrote to|meetings?|appointments?|orders?|payments?|paid|transfers?|invoices?|account|password|results? (?:from|of))\b|\d{6,}", re.I)
 
 
-def question(request: str, page: str = "") -> str:
+def question(request: str, page: str = "", free: bool = True, before: bool = False) -> str:
     """Where to look for the answer to a question that has nothing to do with the open page, else nothing.
 
-    Without this the model first has to read that page, which is slow, and it may even answer from it."""
+    Without this the model first has to read that page, which is slow, and it may even answer from it. A wrong guess
+    would send a question about the user's own mail to a search site. So with a page of any kind open, only questions
+    about the world at large go there at once. `free`: no page is open, or only search results. `before`: something was
+    said before, which a question without a name may follow up on."""
     text = request.strip(" .!?")
     while text != (text := _POLITE.sub("", text).strip()):
         pass
-    if not _ASKS.match(text) or len(_SPLIT.split(text)) > 1 or pair(request) or len(text.split()) > 25:
+    if not _ASKS.match(text) or len(_SPLIT.split(text)) > 1 or pair(request) or len(text.split()) > 25 or _PRIVATE.search(text):
         return ""
     wiki = re.compile(r",?\s*\b(?:according to|on|in|from) wikipedia\b,?\s*", re.I)
     about = " ".join(wiki.sub(" ", text).split())
     rest = re.sub(r"^(?:tell me|show me|get me)\s+", "", about, flags=re.I)
     if _POINTS.search(rest) and not re.search(r"\btime is it in\b", rest, re.I) or re.search(rf"{_ADDRESS}", rest) or re.search(rf"\b(?:{_SITE})\b", rest, re.I):
         return ""
-    names = _NAME.findall(re.sub(r"^\S+\s*", "", rest))
+    names = [n for n in _NAME.findall(re.sub(r"^\S+\s*", "", rest)) if not _NO_NAME.fullmatch(n)]
+    if not (_PUBLIC.search(rest) or wiki.search(text) and names or free and (names or not page.strip() and not before)):
+        return ""
     marks = [re.sub(r"^the ", "", n, flags=re.I) for n in names] + _TOPIC.findall(rest)
-    if page.strip() and all(re.search(rf"\b{re.escape(m)}\b", page, re.I) for m in marks):  # also when nothing in it has a name: it may be about the page
+    if page.strip() and all(re.search(rf"\b{re.escape(m)}\b", page, re.I) for m in marks):  # it may be about the page
         return ""
     if wiki.search(text):
         return SEARCH["wikipedia"] + quote_plus(names[0]) if len(names) == 1 else ""

@@ -630,6 +630,8 @@ def test_the_app_asks_for_its_own_browser_and_not_the_users_chrome(monkeypatch):
 @pytest.mark.parametrize("request_, page, where", [
     ("What's the weather in Denver?", "YouTube\nDenver Nuggets highlights", "duckduckgo.com/?q=What%27s+the+weather+in+Denver"),
     ("Who wrote Dune?", "", "duckduckgo.com/?q=Who+wrote+Dune"),
+    ("what is the news about NASA", "Travel books", "duckduckgo.com/?q=what+is+the+news+about+NASA"),
+    ("What is the news about the bridge?", "The bridge closed", ""),
     ("How high is Mount Everest, according to Wikipedia?", "Shop", "wikipedia.org/w/index.php?search=Mount+Everest"),
     ("Who directed The Third Man?", "the third largest man", "duckduckgo.com/?q=Who+directed+The+Third+Man"),
     ("When was Marie Curie born?", "Marie Curie - Wikipedia", ""),  # the open page is about that
@@ -645,10 +647,48 @@ def test_a_fresh_question_goes_straight_to_a_search(request_, page, where):
     assert where in got if where else got == ""
 
 
+@pytest.mark.parametrize("request_", [
+    "What did HR say about Daniel's termination?", "Does Sarah know about the layoffs?", "When is the therapy session with Dr. Lin?",
+    "Did the transfer to Priya Nair go through?", "Where is order 114-3941689-2203417?", "Which flight leaves before 10 AM?",
+    "Which jacket is under $100?", "Is the Ridge Jacket in stock?", "What's the score?", "What's the temperature tomorrow?",
+    "Is the store open on Sunday?", "How much is shipping to Canada?", "Does the Ridge Jacket come in XXL?", "Who is the CEO?",
+    "How much is the blue mug?", "Did Marco reply about the divorce papers?", "What are the 3 main points?",
+    "News from HR about Sarah", "What's the news about Sarah?", "What is the temperature in Celsius?", "What is the forecast for Friday?",
+])  # fmt: skip
+def test_a_question_that_may_be_about_the_open_page_is_never_sent_to_a_search(request_):
+    for page in ("Inbox\nPriya Nair, Dr. Okafor", "Shop\nRidge Jacket $89.00 Only 3 left", "", "Flights 6:45 am United"):
+        assert instant.question(request_, page, free=False) == ""
+
+
+def test_a_follow_up_without_a_name_is_left_to_the_model():
+    assert instant.question("Who won in 2002?", "World Cup 1998", before=True) == ""
+    assert instant.question("Who is the CEO?", "Apple Inc.", before=True) == ""
+    assert instant.question("Did Marco reply about the divorce papers?") == ""
+    assert "duckduckgo" in instant.question("Who won the Super Bowl in 2020?", "Weather in Denver", before=True)
+
+
+def test_a_page_with_long_names_still_lists_the_right_control():
+    lines = [f'#{n} link "{"A long headline about something else entirely " * 3}{n}"' for n in range(1, 30)]
+    lines += ['#30 link "Council sets date to vote on the new bridge"']
+    assert lines[-1] in agent.fitting(lines, "When is the council vote on the bridge?", 1400)
+    other = [f'#{n} button "Tool {n}"' for n in range(1, 200)] + ['#200 button "Preferences"']
+    assert other[-1] in agent.fitting(other, "Open the settings", 2600, 5500)
+
+
+def test_will_you_is_a_request_and_not_a_question():
+    assert not agent.QUESTION.search("Will you fill in Ann as the full name") and agent.QUESTION.search("Will the museum be open?")
+
+
 def test_the_controls_that_fit_the_request_are_never_left_out():
     lines = [f'#{n} link "Thing {n}"' for n in range(1, 200)] + ['#200 link "Opening hours"']
     short = agent.fitting(lines, "open the hours page", 600)
     assert '#200 link "Opening hours"' in short and short[0] == lines[0] and sum(map(len, short)) < 700
+
+
+def test_the_page_on_show_is_kept_for_a_comparison(site):
+    model = Script("answer \"Cheaper.\"")
+    go(f"open {site}/late and tell me if it is cheaper than this one", model, start=site + "/item")
+    assert "Pages you read before" in model.prompts[0] and "$14.50" in model.prompts[0]
 
 
 def test_a_page_that_asks_for_proof_can_be_left(site):
