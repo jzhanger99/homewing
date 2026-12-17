@@ -345,6 +345,8 @@ class Mind:
             line = self._repair(line)
             reply.append(self._named(line) + "\n")
             yield line + "\n"
+        if not "".join(reply).strip():
+            yield "// nothing that can run\n"  # the engine gives up on an empty reply, but a second try often works
         self.seconds.append(time.monotonic() - started)
         chat = [{"role": m.role, "content": m.content} for m in ask]
         self.turns.append({"messages": [*chat, {"role": "assistant", "content": "".join(reply).strip()}], "clean": True})
@@ -431,8 +433,8 @@ class Gate(SafetyGate):
                 return table.infos[n]
         return None
 
-    async def assess(self, cmd, frame=None, context="", under="", targets=(), held=(), allow_fast=True) -> Verdict:
-        v = await self._assess(cmd, frame, context, under, targets, held, allow_fast)
+    async def assess(self, cmd, frame=None, context="", under="", targets=(), held=(), allow_fast=True, app=None) -> Verdict:
+        v = await self._assess(cmd, frame, context, under, targets, held, allow_fast, app)
         if v.action == "allow" and not self.sure and not self._only_looks(cmd, targets):
             return Verdict("confirm", "you did not say its name, or its browser was making sound, so it is checking that you meant this")
         return v
@@ -452,7 +454,7 @@ class Gate(SafetyGate):
             return set(a["keys"]) <= {"cmd", "[", "]"} or set(a["keys"]) <= {"pageup", "pagedown", "home", "end", "up", "down", "escape"}
         return cmd.verb in ("open", "wait", "scroll", "note", "answer", "done", "look")
 
-    async def _assess(self, cmd, frame=None, context="", under="", targets=(), held=(), allow_fast=True) -> Verdict:
+    async def _assess(self, cmd, frame=None, context="", under="", targets=(), held=(), allow_fast=True, app=None) -> Verdict:
         a, b = cmd.args, self.browser
         if cmd.verb == "open":
             try:
@@ -503,7 +505,7 @@ class Gate(SafetyGate):
             return Verdict("allow")
         if why:
             return Verdict("confirm", why)
-        return await super().assess(cmd, frame, context, under, targets, held, allow_fast)
+        return await super().assess(cmd, frame, context, under, targets, held, allow_fast, app=app)
 
     def _private(self, url: str) -> str:
         host = urlsplit(url).hostname or ""

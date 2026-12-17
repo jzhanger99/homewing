@@ -122,7 +122,8 @@ def test_a_remote_model_needs_its_own_permission():
 def test_reads_content_that_loads_late(site):
     model = Script('answer "marmalade"')
     out, _, _ = go("what is the secret word", model, start=f"{site}/late")
-    assert out.status == "done" and "marmalade" in model.prompts[0]
+    assert out.status == "done", out.text
+    assert "marmalade" in model.prompts[0]
 
 
 def test_a_page_of_cards_is_read_whole_and_each_card_is_listed_once(site):

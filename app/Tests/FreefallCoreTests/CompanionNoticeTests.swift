@@ -16,7 +16,7 @@ import Testing
 
     @Test func everyErrorSaysWhatHappenedInFortyCharacters() {
         let long = String(repeating: "detail ", count: 30)
-        for code in ["timeout", "stuck", "max_turns", "unverified", "instant", "insert", "audio", "audio_busy",
+        for code in ["timeout", "stuck", "max_turns", "unverified", "instant", "insert", "agent_acting", "acting_lock", "audio", "audio_busy",
                      "audio_empty", "capture_start", "task", "error", "something_new"] {
             let n = CompanionNotice.error(code: code, message: long)
             #expect(n.short.count <= CompanionNotice.limit, "\(code): \(n.short)")

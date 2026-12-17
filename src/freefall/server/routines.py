@@ -41,13 +41,25 @@ def match(routines: dict[str, Routine], text: str, *, exact: bool = False) -> Ro
 
 
 async def replay(brain, routine: Routine) -> RunResult | None:
-    """None means the planner can take over. Never retry a possibly posted action."""
+    """None means the planner can take over. Never retry a possibly posted action.
+    A replay posts input like a run, so it holds the acting lock (safety/acting.py)."""
+    with brain.acting():
+        return await _replay(brain, routine)
+
+
+async def _replay(brain, routine: Routine) -> RunResult | None:
     session = brain.executor.s
     brain.task = routine.request
     if not await brain.ring.wait_first():
         return RunResult("error", error="No screen frame for this routine")
     for index, step in enumerate(routine.steps, 1):
         if session.guard_tripped() or session.stopping or brain.killswitch.stopped or brain.interrupted.is_set():
+            return RunResult("stopped")
+        # Frames held by the app: the newest is from before the hold, so no
+        # step resolves on it. Wait for a newer one, or stop and name the cause.
+        if (why := await brain._wait_frames()) is not None:
+            return RunResult("error", error=f"the app stopped sending the screen: {why}")
+        if session.guard_tripped() or session.stopping or brain.killswitch.stopped:
             return RunResult("stopped")
         frame = brain.ring.newest()
         if not frame or not brain.elements or step.action == "plan":

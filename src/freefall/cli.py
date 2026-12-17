@@ -524,6 +524,13 @@ def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
     lang = f", language {language_name(cfg.stt_language)}" if cfg.stt_language else ", language auto"
     if vendor == "fake":
         return f"{cfg.stt} (scripted, no audio is sent anywhere){lang}", None
+    if vendor == "off":
+        # Not a problem to fix: typing works, and no audio goes anywhere.
+        return (
+            "off (your model runs on this computer; pick a speech model here with --stt parakeet:v3 "
+            "or Settings > Voice, or set stt to choose a hosted one)",
+            None,
+        )
     if local_speech.is_local(cfg.stt):
         # Built-in on-device model: check the runtime and the weights, nothing is sent.
         issue = local_speech.problem(cfg.stt)
@@ -739,6 +746,8 @@ async def _run_async(args, cfg: Config) -> int:
     out(f"freefall {__version__} | mode={mode} | session {tele.session_id}")
 
     provider = get_provider(cfg.provider, cfg)
+    for note in cfg.kept_local:
+        out(f"note: {note}")
     decider_spec = cfg.decider
     if not _vendor_has_key(cfg, decider_spec):
         out(f"decider {decider_spec}: key missing, using offline 'local' decider")
@@ -803,6 +812,7 @@ async def _run_async(args, cfg: Config) -> int:
     )
     tasks = TaskStore(Path(cfg.data_dir) / "tasks.sqlite", session=tele.session_id)
     from .act.ax import element_chain
+    from .act.focus import make_front_app
 
     brain = Brain(
         provider=provider,
@@ -817,6 +827,9 @@ async def _run_async(args, cfg: Config) -> int:
         printer=out,
         cursor=cursor_position,
         ax_chain=None if sys.platform == "win32" else element_chain,
+        # Keyboard lines after a terminal confirmation go back to the target
+        # app first (issue #236). Live only: dry-run never asks.
+        front_app=make_front_app() if live else None,
         config=BrainConfig(
             max_turns=cfg.turns_for("drive" if live else "dry-run"),
             max_seconds=cfg.max_seconds,
@@ -946,6 +959,12 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
     from .audio.voice import TranscriptionFailed, VoiceDecisionFailed
     from .audio.early import early_enabled
 
+    if split_spec(cfg.stt)[0] == "off":
+        # public #1220: refuse before recording anything.
+        raise SystemExit(
+            f"speech-to-text: your model {cfg.provider} runs on this computer, so voice is not sent to a hosted "
+            "service. Pass --stt with a speech model on this computer (parakeet:v3) or the hosted one you want."
+        )
     try:
         stt = make_stt(cfg.stt, cfg)
     except ValueError as exc:  # unknown spec, or a local STT URL that is not loopback
@@ -1063,19 +1082,29 @@ def cmd_run(args) -> int:
         cfg.dry_run = False
         if not args.yes_live:
             print("LIVE mode moves your mouse and types on this computer. Esc twice stops it.")
+            from .safety.terminal import ask_line
+
             try:
-                answer = input("Type 'live' to continue: ")
+                answer = ask_line("Type 'live' to continue: ")
             except EOFError:
                 print("aborted: no terminal to type the confirmation in; use --yes-live to skip it")
+                return 2
+            except Exception as exc:  # the flush failed: never read keys typed earlier
+                print(f"aborted: could not clear the keys typed before the prompt ({exc})")
                 return 2
             if answer.strip() != "live":
                 print("aborted")
                 return 2
+    from .safety.acting import AgentActing
+
     try:
         return asyncio.run(_run_async(args, cfg))
     except KeyboardInterrupt:
         print("\nstopped (Ctrl+C); held keys released")
         return 130
+    except AgentActing as exc:
+        print(f"refusing --live: {exc}", file=sys.stderr)
+        return 2
 
 
 # ---------------------------------------------------------------------- replay
@@ -1224,8 +1253,19 @@ STT_LANGUAGE_HELP = (
 )
 
 
+class _ExactArgs(argparse.ArgumentParser):
+    """No flag abbreviations: `--yes` is not `--yes-live` and `--no-c` is not
+    `--no-confirm` (public #63: a shortened flag could turn a run's checks off
+    past a rule that looks for the full name). Subcommands inherit it, since
+    argparse builds them from the parent's class."""
+
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+    p = _ExactArgs(
         prog="freefall",
         description="Voice-and-screen computer-use agent for macOS and Windows",
     )
@@ -1464,7 +1504,7 @@ def _notes_json(args, cfg, store) -> int:
 
 def serve_notes(cfg: Config) -> list[str]:
     """Adjust cfg for an unattended brain and say what changed, in plain words."""
-    notes = []
+    notes = list(cfg.kept_local)  # public #1220, applied by load_config
     if not _vendor_has_key(cfg, cfg.decider):
         notes.append(f"safety checker {cfg.decider} has no key, using the offline 'local' checker")
         cfg.decider = "local"

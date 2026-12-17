@@ -33,10 +33,19 @@ def test_permanent_delete_confirms_before_the_decider(combo):
     assert not decider.calls
 
 
-@pytest.mark.parametrize("combo", ["win+l", "win+r", "rightwin+r"])
-def test_lock_and_run_are_not_hard_confirms(combo):
-    # No rule asks; the risk check decides.
-    assert gate.SafetyGate().rule_check(parse_line(f"press {combo}")) is None
+@pytest.mark.parametrize("combo", ["win+l", "win+r", "rightwin+r", "win+shift+r", "ctrl+win+l"])
+def test_lock_and_run_always_confirm(combo):
+    # Win+R opens the Run box (it starts any command typed into it); Win+L
+    # locks the PC. Both ask whatever the risk score, like a send.
+    v = gate.SafetyGate().rule_check(parse_line(f"press {combo}"))
+    assert v.action == "confirm" and v.reason.startswith(gate.SYSTEM_REASON), v
+
+
+def test_lock_and_run_ask_when_typed_under_a_held_win_key():
+    g = gate.SafetyGate()
+    g.held.add("cmd")
+    assert g.rule_check(parse_line('type "r"')).action == "confirm"
+    assert g.rule_check(parse_line("press l")).action == "confirm"
 
 
 @pytest.mark.parametrize("combo", ["alt+f4", "rightalt+f4", "option+f4", "ctrl+f4", "ctrl+w", "ctrl+q"])

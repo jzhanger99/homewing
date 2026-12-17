@@ -167,11 +167,11 @@ def test_a_backslash_continuation_across_any_line_break_is_one_command(monkeypat
         "'a/freefall' run ",  # after 1,333 x U+2028: 2.4 s when the command start was a regex search
         "freefall run ",
         "'freefall' run ",
-        " freefall run x ",
+        "\u2028osk run x ",
     ],
 )
 def test_the_rule_stays_fast_at_the_type_cap(unit):
-    lead = " " * 1333 if unit.startswith("'a/") else ""
+    lead = "\u2028" * 1333 if unit.startswith("'a/") else ""
     text = (lead + unit * MAX_TYPE_CHARS)[:MAX_TYPE_CHARS]
     best = 1.0
     for _ in range(3):

@@ -10,7 +10,7 @@ License: MIT
 
 - Free and open source (MIT). You pay only your own model API usage, or nothing with a local model.
 - Models: OpenAI, Anthropic, Google Gemini, OpenRouter, or local with Ollama or LM Studio. OpenAI Skydive works only with OpenAI's model and needs a ChatGPT Pro plan ($100+ a month) or a Business Premium seat.
-- Platforms: macOS 14 or later today. Windows and Linux are in preview from v0.2.0 (a Windows MSI and a Linux AppImage, https://github.com/walidboulanouar/freefall/releases).
+- Platforms: macOS 14 or later on Apple silicon today (Intel Macs are not supported). Windows and Linux are in preview from v0.2.0 (a Windows MSI and a Linux AppImage, https://github.com/walidboulanouar/freefall/releases).
 - Background mode: acts inside an app without moving your mouse pointer, so you can keep working.
 - MCP server: other agents (Claude Code, Codex, Cursor) can drive it.
 - Safety: checks enforced in code on your Mac, including a confirmation before sending messages, deleting, buying or paying. Press Esc twice to stop everything.

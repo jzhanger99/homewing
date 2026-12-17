@@ -78,11 +78,16 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "keys",
         "key_envs",
         "decider",
+        # Which other providers and deciders an MCP caller or a client may
+        # pick (safety/egress.py).
+        "allowed_providers",
+        "allowed_deciders",
         "risk_check",
         "risk_threshold",
         "risk_timeout_s",
         "risk_fast_path",
         "confirmations",
+        "drive_allowed",
         "pointer",
         "dexter_url",
         "dexter_allow_cleartext",
@@ -207,9 +212,20 @@ class Config:
     # False: every mutating command waits for the decider.
     risk_fast_path: bool = True
     # Ask before irreversible, high-risk actions (send, delete, pay,
-    # credentials). False: never ask; deny rules still apply. A client can
-    # turn it off per session (session.create `confirmations: false`).
+    # credentials). False: never ask; deny rules still apply. Only the app
+    # that started this brain can turn it off per session (session.create
+    # `confirmations: false`); other clients can only turn it on.
     confirmations: bool = True
+    # Providers and deciders an MCP caller (freefall_run_task) or the client's
+    # live.start may choose besides `provider`, `decider` and `live_provider`
+    # (safety/egress.py). Local ones are always allowed. An entry without a
+    # model ("openrouter") allows any model of that vendor.
+    allowed_providers: list[str] = field(default_factory=list)
+    allowed_deciders: list[str] = field(default_factory=list)
+    # Drive mode (real mouse and keyboard) for clients other than the app
+    # that started this brain. Off: their drive_consent is ignored. The app
+    # that started the brain sets it per session (public #958).
+    drive_allowed: bool = False
 
     # pointer lane: the planner writes `point "Click the Apply button"` and a
     # pointer model does the mouse work. Off unless set. FREEFALL_POINTER and
@@ -272,6 +288,14 @@ class Config:
     key_envs: dict[str, list[str]] = field(default_factory=lambda: {k: list(v) for k, v in DEFAULT_KEY_ENVS.items()})
     base_urls: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_BASE_URLS))
 
+    # Set by load_config only (INTERNAL_FIELDS): never from a config file or
+    # the environment. `named`: the settings the user chose (a config file,
+    # an FREEFALL_/FREEFALL_ variable or a flag). A planner on this
+    # computer keeps every job it did not name on this computer (public
+    # #1220, safety/egress.keep_local); `kept_local` says what that changed.
+    named: frozenset[str] = field(default_factory=frozenset, repr=False, compare=False)
+    kept_local: list[str] = field(default_factory=list, repr=False, compare=False)
+
     # ---- secrets (never stored, read from env at call time) ----
     def api_key(self, vendor: str) -> str | None:
         for name in self.key_envs.get(vendor, []):
@@ -326,7 +350,9 @@ class Config:
 
     def public_dict(self) -> dict[str, Any]:
         """Config for logs. Contains env var names only, never values."""
-        return {f.name: getattr(self, f.name) for f in fields(self)}
+        out = {f.name: getattr(self, f.name) for f in fields(self)}
+        out["named"] = sorted(self.named)  # JSON has no sets
+        return out
 
 
 def _checked(key: str, current: Any, value: Any) -> Any:
@@ -375,10 +401,17 @@ def _checked_ollama(value: Any) -> dict[str, Any]:
     return dict(value)
 
 
-def _apply(cfg: Config, data: dict[str, Any]) -> None:
-    names = {f.name for f in fields(cfg)}
+INTERNAL_FIELDS = frozenset({"named", "kept_local"})
+
+
+def _apply(cfg: Config, data: dict[str, Any]) -> set[str]:
+    """Set what `data` names; returns the settings it set."""
+    names = {f.name for f in fields(cfg)} - INTERNAL_FIELDS
+    applied = set()
     for key, value in data.items():
         key = key.replace("-", "_")
+        if key in names or key in ("keys", "ollama"):
+            applied.add(key)
         if key in ("keys", "base_urls"):
             if not isinstance(value, dict) or not all(isinstance(item, str) for item in value.values()):
                 raise ValueError(f"config {key!r} must be a table of strings")
@@ -391,6 +424,7 @@ def _apply(cfg: Config, data: dict[str, Any]) -> None:
             cfg.ollama.update(_checked_ollama(value))
         elif key in names:
             setattr(cfg, key, _checked(key, getattr(cfg, key), value))
+    return applied
 
 
 def _coerce(current: Any, raw: str, env: str = "") -> Any:
@@ -413,7 +447,9 @@ def _coerce(current: Any, raw: str, env: str = "") -> Any:
             raise ConfigError(f"{name} must be a finite number, got {raw!r}")
         return value
     if isinstance(current, list):
-        return [p for p in raw.split(",") if p]
+        # "com.one, com.two" is the way people write a list. A leftover space
+        # would be part of the id, so it would never match the real bundle id.
+        return [p.strip() for p in raw.split(",") if p.strip()]
     return raw
 
 
@@ -450,6 +486,7 @@ def _only_adds_exclusions(cfg: Config, data: dict[str, Any]) -> dict[str, Any]:
 
 def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None = None) -> Config:
     cfg = Config()
+    named: set[str] = set()
     paths = [Path(path).expanduser()] if path is not None else CONFIG_PATHS
     for p in paths:
         if path is None and not p.is_file():
@@ -459,20 +496,25 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
             data = tomllib.loads(p.read_bytes().decode("utf-8-sig"))
             if path is None and p == CWD_CONFIG:
                 data = _only_adds_exclusions(cfg, _untrusted(data))
-            _apply(cfg, data)
+            named |= _apply(cfg, data)
         except (OSError, ValueError) as exc:
             detail = exc.strerror if isinstance(exc, OSError) else str(exc)
             raise ConfigError(f"cannot read config {p}: {detail}") from exc
     for f in fields(cfg):
+        if f.name in INTERNAL_FIELDS:
+            continue
         env = f"FREEFALL_{f.name.upper()}"
         raw = os.environ.get(env)
         if raw is not None and not isinstance(getattr(cfg, f.name), dict):
             setattr(cfg, f.name, _coerce(getattr(cfg, f.name), raw, env))
+            named.add(f.name)
     for env, name in FREEFALL_ENVS.items():
         if os.environ.get(env):
             setattr(cfg, name, _coerce(getattr(cfg, name), os.environ[env], env))
+            named.add(name)
     if overrides:
-        _apply(cfg, {k: v for k, v in overrides.items() if v is not None})
+        named |= _apply(cfg, {k: v for k, v in overrides.items() if v is not None})
+    cfg.named = frozenset(named)
     # Path("") is the current directory. Only store notes, tasks or logs
     # there if the user chose it explicitly (e.g. ".").
     if not cfg.data_dir.strip():
@@ -497,6 +539,11 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
             f"stt_early must be auto, on or off, not {cfg.stt_early!r} (check FREEFALL_STT_EARLY or the config file)"
         )
     cfg.stt_early = early
+    # public #1220: a planner on this computer keeps the safety check and
+    # speech-to-text on it too, unless the user named a hosted one.
+    from .safety.egress import keep_local
+
+    cfg.kept_local = keep_local(cfg)
     return cfg
 
 

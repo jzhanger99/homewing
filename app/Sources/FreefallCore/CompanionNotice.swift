@@ -55,6 +55,10 @@ public struct CompanionNotice: Equatable, Sendable {
             short = "That command did not run"
         case "insert":
             short = "Insert did not run"
+        case "agent_acting":
+            short = "Another agent is acting"
+        case "acting_lock":
+            short = "Cannot create the acting lock"
         case "audio", "audio_busy", "audio_empty":
             short = "I could not hear that"
         case "capture_start":

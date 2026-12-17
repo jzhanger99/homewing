@@ -368,6 +368,46 @@
       },
       "p": "macos",
       "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "freefall run ",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "freefall run --li",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "freefall run \\",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "freefall run --live --yes\\",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "su\\\ndo ls",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#322"
     }
   ],
   "texts": []
