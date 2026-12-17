@@ -32,6 +32,7 @@ ACCOUNT = {*MAIL, "google calendar", "google photos", "google docs", "google dri
            "icloud", "whatsapp"}  # fmt: skip
 # Where to sign in, for sites that show an advertisement first. The others lead there by themselves.
 WAY_IN = {
+    "gmail": "https://accounts.google.com/ServiceLogin?continue=https://mail.google.com/mail/u/0/",
     "google calendar": "https://accounts.google.com/ServiceLogin?continue=https://calendar.google.com/calendar/u/0/r",
     "google photos": "https://photos.google.com/login", "google drive": "https://drive.google.com/drive/u/0/my-drive",
     "outlook": "https://outlook.live.com/owa/?nlp=1", "yahoo mail": "https://login.yahoo.com/?done=https%3A%2F%2Fmail.yahoo.com%2F",
