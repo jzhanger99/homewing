@@ -20,7 +20,7 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: python -m pytest tests_homewing
       # Freefall's own tests for the engine. The ones left out check its release files and workflows, which we do not use.
-      - run: python -m pytest tests --ignore tests/test_ci_gate.py --ignore tests/test_release_files.py --ignore tests/test_windows_msi_python.py
+      - run: python -m pytest tests --ignore tests/test_ci_gate.py --ignore tests/test_release_files.py --ignore tests/test_windows_msi_python.py --ignore tests/test_windows_msi_installer.py
 
   mac-app:
     runs-on: macos-latest
