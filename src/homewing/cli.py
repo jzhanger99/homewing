@@ -14,10 +14,11 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from freefall.safety.killswitch import KillSwitch
 
-from . import __version__, agent, connect, learn, rules, settings
+from . import __version__, agent, connect, instant, learn, rules, settings, signin
 
 ON, OFF = {"on", "yes", "true", "1"}, {"off", "no", "false", "0"}
 HELP = "Type a request, or: talk, good, bad, stop (Ctrl+C while it works), quit"
@@ -79,6 +80,10 @@ async def listen(cfg: dict, chunks=None, stt=None, patience: float = 12.0) -> st
     return ""
 
 
+ABOUT = ("I use a web browser for you. Ask me a question, such as: what is the weather in Boston? Ask me to open something: pull up my email, or open YouTube and "
+         "search for jazz. Or give me a small job on a website. I ask you before I send, buy or delete anything.")  # fmt: skip
+
+
 class Session:
     def __init__(self, cfg: dict, quiet: bool = False):
         self.cfg, self.quiet = cfg, quiet
@@ -86,6 +91,9 @@ class Session:
         self.history: list[tuple[str, str]] = []
         self.last: agent.Outcome | None = None
         self.stop = None  # stops the task that is running
+        self.elsewhere = ""  # the user's site that was just opened in their everyday browser
+        self.signing = None  # the window in which the user signs in, while it is open
+        self.say = print  # tells the user something in the middle of a task
 
     async def __aenter__(self):
         if not self.cfg["browser"]:
@@ -113,11 +121,45 @@ class Session:
 
     async def ask(self, request: str, sure: bool = True) -> agent.Outcome:
         kept = self.history  # a service that is connected meanwhile starts a new one
+        if mail := instant.mailbox(request):
+            self.use_mail(mail)
+            self.last = agent.Outcome("done", f"Okay. From now on, your email is {instant.MAIL[mail]}.", 0)
+            return self.last
+        if instant.asks_for_help(request):
+            self.last = agent.Outcome("asked", ABOUT, 0)
+            return self.last
+        if instant.which_bank(request):
+            self.last = agent.Outcome("asked", "Which bank do you use? Say its name, for example: open my Chase account.", 0)
+            kept.append((request, self.last.text))
+            return self.last
+        if out := await self._everyday(request):
+            kept.append((request, out.text))
+            self.last = out
+            return out
+        about, self.elsewhere = self.elsewhere, ""
+        asked = None  # the account that the user was last asked to sign in to
+        start = self.browser.url if self.browser.open else ""
         for _ in range(3):
             if not self.browser.open:  # the user closed the window
                 self.browser = agent.new_browser(self.cfg)
                 await self.browser.start()
-            out = await self._once(request, sure)
+            out = await self._once(request, sure, about)
+            if asked and out.status == "done" and out.place and out.place not in self.cfg["signed_in"]:
+                self.cfg["signed_in"] = [*self.cfg["signed_in"], out.place]
+                settings.save({**settings.load(), "signed_in": self.cfg["signed_in"]})
+            if out.status == "sign_in" and asked != out.account and not self.cfg["headless"] and (self.quiet or sys.stdin.isatty()):
+                asked = out.account
+                try:
+                    if await self._sign_in(out):
+                        self.browser = agent.new_browser(self.cfg)
+                        self.browser.after_sign_in = True
+                        await self.browser.start()
+                        if not out.place and start.startswith("http"):  # the request may speak of the page that was open
+                            await self.browser.show(start)
+                        continue
+                    out = agent.Outcome("stopped", "", out.seconds)
+                except (RuntimeError, OSError, rules.Refused) as exc:
+                    out = agent.Outcome("error", str(exc).split("\n")[0][:200], out.seconds)
             if out.status != "needs_you" or self.cfg["headless"] or not sys.stdin.isatty():
                 break
             print(out.text)
@@ -128,11 +170,56 @@ class Session:
             kept.append((request, out.text))
         return out
 
-    async def _once(self, request: str, sure: bool) -> agent.Outcome:
+    async def _everyday(self, request: str) -> agent.Outcome | None:
+        """Only to see their own email or account, people use the browser that already knows them, as Freefall does."""
+        site = instant.just_open(request, self.cfg["mail"])
+        if not site or not self.cfg["everyday"] or self.cfg["headless"] or site in self.cfg["signed_in"]:
+            return None
+        began, url = time.monotonic(), instant.address(site)
+        try:
+            rules.check_url(url, self.cfg["blocked_sites"])
+        except rules.Refused as exc:
+            return agent.Outcome("error", str(exc), 0)
+        if not await asyncio.to_thread(signin.everyday, url):
+            return None
+        self.elsewhere = site
+        what = "your email" if site in instant.MAIL else instant.title(urlsplit(url).hostname or "")
+        return agent.Outcome("done", f"I opened {what} in your own browser.", time.monotonic() - began, place=site)
+
+    def use_mail(self, mail: str) -> None:
+        self.cfg["mail"] = mail
+        settings.save({**settings.load(), "mail": mail})
+
+    async def _sign_in(self, out: agent.Outcome) -> bool:
+        """Let the user sign in, in a normal window. False if they stopped it."""
+        stopped = False
+        self.signing = await self.browser.sign_in(out.locked)
+
+        def stop() -> None:
+            nonlocal stopped
+            stopped = True
+            self.signing.ended.set()
+
+        self.stop = stop
+        with contextlib.suppress(NotImplementedError):  # Windows
+            asyncio.get_running_loop().add_signal_handler(signal.SIGINT, stop)
+        try:
+            elsewhere = " If your email is somewhere else, " + ("say" if self.quiet else "press Ctrl+C and type") + ": my email is Outlook."
+            self.say(f"Please sign in to {out.account} in the window that just opened. I cannot see what you type there. "
+                     + ("" if out.place else "Check first that it is the right site. ")
+                     + "Close that window when you are done, and I will carry on." + (elsewhere if out.account == "Gmail" else ""))
+            await self.signing.closed()
+        finally:
+            self.stop = self.signing = None
+            with contextlib.suppress(NotImplementedError):
+                asyncio.get_running_loop().add_signal_handler(signal.SIGINT, self.quit)
+        return not stopped
+
+    async def _once(self, request: str, sure: bool, about: str = "") -> agent.Outcome:
         kill, loop, began = KillSwitch(), asyncio.get_running_loop(), time.monotonic()
         show = (lambda _: None) if self.quiet else lambda m: print(f"  {m.split('  ', 1)[-1]}")
         task = asyncio.create_task(agent.run(request, self.browser, self.cfg, self.model, confirm=self.confirm, show=show,
-                                             history=self.history, killswitch=kill, tell=self.tell, sure=sure))  # fmt: skip
+                                             history=self.history, killswitch=kill, tell=self.tell, sure=sure, about=about))  # fmt: skip
 
         def stop() -> None:  # first the engine's own stop, then also whatever it is waiting for
             kill.trigger("you stopped it")
@@ -158,7 +245,7 @@ class Session:
 
 def report(out: agent.Outcome) -> str:
     text = {
-        "done": out.text, "asked": out.text, "needs_you": out.text, "declined": "Okay, I stopped there.",
+        "done": out.text, "asked": out.text, "needs_you": out.text, "sign_in": out.text, "declined": "Okay, I stopped there.",
         "stopped": "Stopped.", "max_turns": "I could not finish that in the steps I am allowed.",
         "timeout": "I ran out of time on that.", "stuck": "I got stuck on that.",
     }.get(out.status) or f"That did not work: {out.text}"  # fmt: skip

@@ -2,7 +2,7 @@
 
 In:  {"do": "hello" | "prepare" | "listen" | "handsfree" | "ask" | "answer" | "stop" | "set" | "key" | "connect" | "unconnect"
             | "disconnect" | "quit", ...}
-Out: {"on": "state" | "progress" | "listening" | "handsfree" | "called" | "loud" | "queued" | "level" | "heard" | "step" | "confirm" | "answer"
+Out: {"on": "state" | "progress" | "listening" | "handsfree" | "called" | "loud" | "queued" | "level" | "heard" | "step" | "note" | "confirm" | "answer"
             | "connected" | "unconnected" | "error" | "idle", ...}
 It opens no port: only the app that started it can talk to it.
 """
@@ -26,7 +26,7 @@ from array import array
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import agent, cli, connect, ears, settings, sound
+from . import agent, cli, connect, ears, instant, settings, sound
 
 OLLAMA = "https://github.com/ollama/ollama/releases/download/v0.40.22/ollama-darwin.tgz"
 OLLAMA_SHA256 = "52d17a0e4611b998c30aab437361a93503e0a9d0c9dc89e8f7eec21794aaa042"
@@ -210,6 +210,7 @@ class App:
             if CHANNEL == "chromium":
                 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers())
             s = cli.Session(self._cfg(), quiet=True)
+            s.say = self._note
             s.confirm, s.tell = self._confirm, lambda step: self.send({"on": "step", "text": plain(step)})
             await s.__aenter__()
             self.session = s
@@ -226,6 +227,27 @@ class App:
             return False
         finally:
             self.reply = None
+
+    def _note(self, text: str) -> None:
+        """Something the user has to do before the request can go on."""
+        self.send({"on": "note", "text": text})
+        self.saying = ears.nameless(text)
+        self.voice = cli.speak(self.saying, self.session.cfg if self.session else settings.load())
+
+    def _signing(self, request: str, typed: bool = False) -> bool:
+        """While the user signs in, only what is about that counts."""
+        if not (window := self.session and self.session.signing):
+            return False
+        if typed and ears.halts(request):
+            self.halt()
+        elif mail := instant.mailbox(request) or instant.mailbox(request + " for email"):
+            self.session.use_mail(mail)
+            window.ended.set()
+        elif ears.DONE.match(request):
+            window.ended.set()
+        elif typed:
+            self.send({"on": "note", "text": "First finish signing in and close that window. Or say stop."})
+        return True
 
     async def _levels(self, chunks):
         async for pcm, rate in chunks:
@@ -357,6 +379,8 @@ class App:
             return True
         if self.job and not self.job.done() and ears.halts(request) or self.weighing and ears.STOP.match(request):
             self.halt()
+        elif self._signing(request):
+            pass
         elif self.reply:  # it waits for a yes or no. A yes takes a click: anyone in the room, or a video, could say it
             if ears.NO.match(request):
                 self.halt()
@@ -541,6 +565,8 @@ class App:
             if self.session:
                 self.session.cfg.update(self._cfg())
             self.send(self.state())
+        elif do == "ask" and self._signing(str(said.get("text", "")), typed=True):
+            pass
         elif do in ("prepare", "listen", "ask"):
             if self.job and not self.job.done() or do == "listen" and self.ears and not self.ears.done():
                 return True  # one thing at a time

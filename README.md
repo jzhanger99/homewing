@@ -47,7 +47,7 @@ With a connected model, your requests and the text of the page open in Homewing'
 
 ### Good to know
 
-The app brings its own browser (Chrome for Testing), so it never opens or reads your normal one. macOS asks once whether it may use the microphone. It needs no other macOS permission.
+The app brings its own browser (Chrome for Testing), and it cannot read or control your normal one. macOS asks once whether it may use the microphone. It needs no other macOS permission.
 
 You can also download `Homewing-mac.zip` from the [latest release](https://github.com/jzhanger99/homewing/releases/latest). The app is not registered with Apple yet, so macOS blocks the first start of a copy that came through a web browser: go to System Settings > Privacy & Security and press **Open Anyway**.
 
@@ -80,6 +80,14 @@ homewing setup
 Ollama has to be running: open its app, or run `ollama serve`.
 
 </details>
+
+## Your email and accounts
+
+- **"Pull up my email"** opens it in the browser you use every day, where you are already signed in. Homewing cannot see or control anything there. To switch this off: `homewing set everyday off`.
+- **"Read my emails"** or **"what's on my calendar today?"** needs Homewing's own browser. The first time, it opens a normal window in which you sign in. Homewing does not control that window and cannot see what you type. Close it when you are done, and Homewing carries on.
+- **If your email is not Gmail,** say "my email is Outlook" (or Yahoo, or iCloud).
+
+These sign-ins stay on your computer, in `~/.homewing`. They are not protected by the Mac's Keychain, so anybody who can read your files can use them. Delete the `browser-profile` folders there to sign out of everything. If you connected an online AI service, the pages that Homewing reads, including emails, go to that service.
 
 ## Use
 
@@ -150,7 +158,7 @@ The first row is the one to expect. The two misses there were a site that asked 
 - **Voice:** tested with computer-generated voices fed in as sound, from speech to finished answer, but not yet with a real microphone. It starts about 1.3 seconds after you stop talking, and can mishear names in a noisy room. Hands-free, a television or a call can be taken for a request, and it cannot hear you while it speaks.
 - **Connected AI services** were tested with pretend servers that speak each service's format, not yet with a paid account.
 - **Training:** tried once, as an experiment on a much smaller model. See [Does training work?](#does-training-work)
-- **Only the browser.** It does not control other apps, and its window does not share your normal Chrome's sign-ins.
+- **Only the browser.** It does not control other apps, and its window does not share your normal browser's sign-ins.
 - It reads text and controls, so drawings and video are hard for it. `homewing set see_screen on` adds screenshots, which is slower and little tested.
 - **Linux:** the automatic tests pass there, but nobody has used it there yet. Windows is untested.
 

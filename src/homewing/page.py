@@ -12,6 +12,7 @@ import functools
 import os
 import re
 import time
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from freefall.act.events import HeldState
@@ -21,7 +22,7 @@ from freefall.elements import ElementStore, ElementTable, parse_table
 from freefall.types import Frame
 
 from .instant import WEB_SEARCH
-from . import rules, settings
+from . import rules, settings, signin
 from .instant import to_url
 from .page_scripts import ACTIVE, COLLECT, DESCRIBE, ITEMS, TEXT
 
@@ -122,7 +123,7 @@ class Browser:
         self.cfg, self.clock, self.killswitch = cfg, clock, killswitch
         self.ring, self.elements, self.held = FrameRing(8), ElementStore(), HeldState()
         self.text = self.title = self.url = ""
-        self.more_below = self.money = self.robot = False
+        self.more_below = self.money = self.robot = self.signed_out = self.sign_in_page = False
         self.focus: dict | None = None
         self._pw = self._ctx = self._page = None
         self._handles: dict[int, tuple] = {}
@@ -132,6 +133,7 @@ class Browser:
         self.pick: dict | None = None
         self.missing = False  # the site said that there is no page at this address
         self._status: dict[str, int] = {}
+        self.after_sign_in = False  # many banks forget the user when a browser ends, unless it takes up where it left off
         self.ask = None  # asks the user about a question the page put up: async (message) -> bool
         self._refused = ""  # the page's question that was answered with no
         self._inflight: dict = {}
@@ -150,24 +152,42 @@ class Browser:
         return False
 
     # ------------------------------------------------------------ lifecycle
+    @property
+    def profile(self) -> Path:
+        channel = self.cfg["channel"]
+        return settings.home() / ("browser-profile" if channel == "chrome" else f"browser-profile-{channel}")  # a profile fits one browser
+
+    @property
+    def _args(self) -> list[str]:
+        """Chrome itself cannot find a blocked site, whatever leads there: redirects, frames and scripts included."""
+        blocked = ", ".join(f"MAP {s} ~NOTFOUND, MAP *.{s} ~NOTFOUND" for s in self.cfg["blocked_sites"])
+        return [f"--host-resolver-rules={blocked}"] if blocked else []
+
+    async def sign_in(self, url: str) -> signin.Window:
+        """Close this window, and open a normal one in which the user signs in. It is not controlled or read."""
+        rules.check_url(url, self.cfg["blocked_sites"])
+        if not self.program:
+            raise RuntimeError("Google Chrome was not found, so there is no window to sign in with.")
+        await self.close()
+        return signin.Window(self.program, self.profile, url, self._args)
+
     async def start(self) -> None:
         from playwright.async_api import async_playwright
 
         with own_process_group():
             self._pw = await async_playwright().start()
-        blocked = ", ".join(f"MAP {s} ~NOTFOUND, MAP *.{s} ~NOTFOUND" for s in self.cfg["blocked_sites"])
         channel = self.cfg["channel"]
+        await signin.end_left_over(self.profile)
         try:
             self._ctx = await self._pw.chromium.launch_persistent_context(
-                str(settings.home() / ("browser-profile" if channel == "chrome" else f"browser-profile-{channel}")),  # a profile fits one browser
+                str(self.profile),
                 channel=None if channel == "chromium" else channel,
                 headless=self.cfg["headless"],
                 chromium_sandbox=True,  # Playwright turns Chrome's sandbox off by default
                 viewport={"width": SIZE[0], "height": SIZE[1]},
                 accept_downloads=False,
                 handle_sigint=False,
-                # Chrome itself cannot find a blocked site, whatever leads there: redirects, frames and scripts included.
-                args=[f"--host-resolver-rules={blocked}"] if blocked else [],
+                args=[*self._args, *(["--restore-last-session"] if self.after_sign_in else [])],
             )
         except BaseException as exc:
             await self.close()
@@ -177,11 +197,25 @@ class Browser:
             if "is not found" in said or "executable doesn't exist" in said:
                 raise RuntimeError("Google Chrome was not found. Install it, or use Chromium: playwright install chromium, then homewing set channel chromium") from exc
             raise
+        self.program = signin.program(channel, self._pw.chromium.executable_path)
         self._ctx.set_default_timeout(6000)
         self._ctx.on("page", self._use)
         self._ctx.on("close", lambda _: setattr(self, "_ctx", None))
-        self._use(self._ctx.pages[0] if self._ctx.pages else await self._ctx.new_page())
+        if self.after_sign_in:  # what the user had open in that window is not part of the task
+            fresh = await self._ctx.new_page()
+            for page in [p for p in self._ctx.pages if p is not fresh]:
+                await page.close()
+            self._use(fresh)
+        else:
+            self._use(self._ctx.pages[0] if self._ctx.pages else await self._ctx.new_page())
         await self._ctx.route("**/*", self._guard)
+
+    async def show(self, url: str) -> None:
+        with contextlib.suppress(Exception):
+            rules.check_url(url, self.cfg["blocked_sites"])
+            await (await self.page()).goto(url, wait_until="domcontentloaded")
+            await self.settle()
+            await self.observe()
 
     def _use(self, page) -> None:
         self._page = page
@@ -348,6 +382,9 @@ class Browser:
         self.money = rules.takes_money(self.url, self.text)
         fields = [i["label"] for i in infos if i.get("editable") or i["role"] == "checkbox"]
         self.robot = rules.robot_check(self.url, self.text, fields)
+        self.signed_out = rules.signed_out(self.url, [i["label"] for i in infos if i["role"] in ("link", "button")])
+        # a page that is there to sign in, not one that only has a link for it
+        self.sign_in_page = rules.sign_in_page(self.url) or self.signed_out and any(i.get("editable") and re.search(r"pass.?(?:word|code)", i["label"], re.I) for i in infos)
         shot = await self._shot(page)
         self._count += 1
         data = {

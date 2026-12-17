@@ -13,6 +13,9 @@ DEFAULTS: dict[str, Any] = {
     "model": "ollama:qwen3.5:4b",  # any Freefall provider spec; only local ones run unless allow_remote is on
     "allow_remote": False,
     "model_url": "",  # the address of an openai-compatible model
+    "everyday": True,  # "pull up my email" opens it in the browser that you use every day, where you are signed in
+    "signed_in": [],  # the sites that you signed in to in Homewing's own browser
+    "mail": "gmail",  # where "my email" is: gmail, outlook, yahoo mail or icloud mail
     "stt": "parakeet:v3",  # speech to text on this computer
     "channel": "chrome",  # "chromium" uses the browser Playwright installs
     "headless": False,

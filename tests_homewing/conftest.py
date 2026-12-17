@@ -14,6 +14,7 @@ PAGES = {
     "/settings": "<title>Settings</title><main><select aria-label=Language><option>English<option>French</select>"
                  "<button onclick=\"document.title='Deleted'\">Delete account</button></main>",
     "/login": "<title>Sign in</title><main><input aria-label=Email><input type=password aria-label=Password></main>",
+    "/signin": "<title>Sign in</title><main><h1>Sign in</h1><input aria-label='Email or phone'><button>Next</button></main>",
     "/robot": "<title>One moment</title><main><p>Verify you are human</p><input type=checkbox aria-label='I am not a robot'></main>",
     "/message": "<title>Chat</title><main><form action='/sent'><input name=m aria-label='Write a message'></form></main>",
     "/cards": "<title>Books</title><ul>" + "".join(
@@ -84,3 +85,13 @@ def _no_model_is_woken(monkeypatch):
     from homewing import ears
 
     monkeypatch.setattr(ears, "wake", lambda *_: None)
+
+
+@pytest.fixture(autouse=True)
+def opened(monkeypatch):
+    """What would have been shown in the everyday browser of whoever runs the tests."""
+    from homewing import signin
+
+    urls = []
+    monkeypatch.setattr(signin, "everyday", lambda url: urls.append(url) or True)
+    return urls

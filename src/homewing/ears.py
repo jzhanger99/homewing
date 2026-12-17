@@ -29,6 +29,8 @@ _HALT = re.compile(r"\b(?:stop|cancel|never ?mind|abort|wait|hold on|hang on)\b"
 # The same, with nothing else in it: "find a bus stop" is a request.
 STOP = re.compile(r"^\W*(?:(?:please|okay|ok|no|oh|hey)\W+)*(?:stop|cancel|abort|wait|hold on|hang on|never ?mind)"
                   r"(?:\W+(?:it|that|this|everything|an?|second|minute|moment|please|now|stop|cancel|wait|never ?mind))*\W*$", re.I)
+# Said while the window for signing in is open.
+DONE = re.compile(r"^\W*(?:(?:okay|ok|all|alright|yes|homewing)\W+)*(?:(?:i'?m|i am|we'?re|it'?s)\W+)?(?:all )?(?:done|finished|signed in|logged in)(?:\W+(?:now|signing in|already))*\W*$", re.I)
 NO = re.compile(r"^\W*(?:no|nope|don'?t|do not|no thanks?|stop|cancel)\b", re.I)
 
 JUDGE = """Homewing is a voice assistant that uses a web browser: it opens sites, searches, looks things up and answers questions with them. Its microphone is on in a room. For each thing that was said, decide whether the speaker wants Homewing to do something.

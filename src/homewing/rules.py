@@ -54,8 +54,27 @@ ROBOT_TEXT = re.compile(
     r"characters (?:seen|shown|you see) in the (?:image|picture)|press (?:and|&) hold to|security check to access", re.I)
 
 
+# Sites must print this notice when a check runs out of sight. It asks nothing of anyone.
+_NOTICE = re.compile(r"[^.\n]*protected by (?:Google )?reCAPTCHA[^\n]*", re.I)
+_WAY_IN = re.compile(r"(?:hello,? |hi,? |please )?(?:sign|log) ?in(?: account.{0,12}| (?:to|with|using|on) .{1,40})?|(?:sign|log) into .{1,30}", re.I)
+
+
+def sign_in_page(url: str) -> bool:
+    """A page that is there to sign in, by its address."""
+    where = url.split("?")[0]
+    return bool(re.search(r"//(?:accounts|login|signin|auth|idmsa)\.|/(?:signin|sign-in|login|log-in)(?:/|$)"
+                          # where Google and Microsoft send somebody they do not know: an advertisement for the service
+                          r"|//workspace\.google\.com/|//www\.microsoft\.com/|//www\.google\.com/(?:intl/[^/]+/)?(?:gmail|photos|calendar|drive|docs)/", where, re.I))
+
+
+def signed_out(url: str, labels: list[str]) -> bool:
+    """A page that does not know the user: a sign-in page, or one that offers to sign in."""
+    return sign_in_page(url) or any(_WAY_IN.fullmatch(x.strip()) for x in labels)
+
+
 def robot_check(url: str, text: str, labels: list[str]) -> bool:
     """A page that is mostly a check for robots, or a field that asks for the answer to one."""
+    text = _NOTICE.sub("", text)
     return bool(ROBOT_URL.search(url.split("?")[0]) or len(text) < 3000 and ROBOT_TEXT.search(text)
                 or any(ROBOT_TEXT.search(x) for x in labels))
 

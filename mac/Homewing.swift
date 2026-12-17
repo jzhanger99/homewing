@@ -141,6 +141,7 @@ final class Model: ObservableObject {
     @Published var next = ""  // heard while something else was being done
     @Published var link = Link()
     @Published var steps: [String] = []
+    @Published var signing = false
     @Published var answer = ""
     @Published var good = true
     @Published var question = (what: "", why: "")
@@ -199,7 +200,13 @@ final class Model: ObservableObject {
             if text.isEmpty { phase = .resting; trouble = "I did not hear anything. Press \(shortcut) to try again, or type." } else { phase = .working; next = ""; trouble = ""; answer = ""; steps = []; say(text, mine: true) }
         case "step":
             phase = .working
+            signing = false
             steps = Array((steps + [text]).suffix(4))
+        case "note":  // the user has to sign in first, in a window of their own
+            signing = true
+            phase = .working
+            say(text)
+            open = true
         case "confirm":
             let what = m["what"] as? String ?? ""
             question = (what.prefix(1).uppercased() + what.dropFirst(), m["why"] as? String ?? "")
@@ -208,6 +215,7 @@ final class Model: ObservableObject {
             phase = .asking
             open = true
         case "answer":
+            signing = false
             answer = text
             good = m["ok"] as? Bool ?? true
             phase = .answered
@@ -241,11 +249,13 @@ final class Model: ObservableObject {
             if m["try"] as? Int == attempt { link.busy = false; link.trouble = text }
         case "idle":
             progress = nil
+            signing = false
             next = ""
             if phase != .listening, chat.last?.mine == true { say("Stopped.") }
             if busy { phase = .resting }
         case "ended":
             progress = nil
+            signing = false
             handsfree = false
             starting = false
             next = ""
@@ -257,7 +267,7 @@ final class Model: ObservableObject {
         changed()
     }
 
-    private func clear() { steps = []; answer = ""; trouble = ""; level = 0 }
+    private func clear() { signing = false; steps = []; answer = ""; trouble = ""; level = 0 }
     private func say(_ text: String, mine: Bool = false, good: Bool = true) { chat = Array((chat + [Line(mine: mine, text: text, good: good)]).suffix(40)) }
 
     /// The microphone button and the shortcut: on with one press, off with the next.
@@ -331,6 +341,7 @@ final class Model: ObservableObject {
 
     func send() {
         let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        if signing, !text.isEmpty { typed = ""; say(text, mine: true); return engine.say(["do": "ask", "text": text]) }
         guard isReady, !text.isEmpty, phase != .working, phase != .asking else { return }
         let wasListening = phase == .listening
         clear()
@@ -343,6 +354,8 @@ final class Model: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + (wasListening ? 0.4 : 0)) { self.engine.say(["do": "ask", "text": text]) }
         changed()
     }
+
+    func signedIn() { engine.say(["do": "ask", "text": "I'm signed in"]) }
 
     func answer(_ yes: Bool) {
         // A click that was already on its way when the question came up is not a yes.
@@ -462,6 +475,7 @@ struct BarView: View {
     private var prompt: String {
         switch model.phase {
         case .listening: return "Listening… or type here"
+        case .working where model.signing: return "Waiting for you to sign in"
         case .working: return model.open ? "Working on it…" : model.steps.last.map { $0 + "…" } ?? "Working on it…"
         case .asking: return "Waiting for you"
         default: return model.updating ? "Updating…" : model.isStarting ? "Starting…" : model.starting ? "Getting ready to listen…" : model.called ? "Yes?" : model.handsfree ? (model.loud != .distantPast ? "A page is making sound. Start with “Homewing”." : model.byName ? "Listening. Start with “Homewing”." : "Listening. Just say what you need.") : "Ask Homewing…"
@@ -538,7 +552,9 @@ struct BarView: View {
                     .onChange(of: model.chat.count) { if let last = model.chat.last { scroll.scrollTo(last.id, anchor: .bottom) } }
                 }
             }
-            if model.phase == .working, let step = model.steps.last {
+            if model.signing {
+                Button("I’m signed in") { model.signedIn() }.controlSize(.large)
+            } else if model.phase == .working, let step = model.steps.last {
                 Label(step, systemImage: "arrow.right").foregroundStyle(.secondary).lineLimit(1)
             }
             if model.phase == .asking {

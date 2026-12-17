@@ -148,6 +148,9 @@ def chooser(request: str):
     return choose
 
 
+# Small models say this out of habit, without having tried.
+_REFUSES = re.compile(r"\b(?:cannot|can.?t|can not|don.?t|do not|unable to|not able to|not allowed to)\b.{0,40}\b(?:access|open|browse|log ?in|retrieve|view|play|control|interact)\b"
+                      r"|\bas an ai\b|\bnot have (?:the ability|permission)\b", re.I)  # fmt: skip
 # Requests that need the text of the page although they are not questions.
 _READS = re.compile(r"\b(?:summar\w+|sum up|explain|describe|translate|compare|list (?:all|the|every)|find|give me|get me|read|show me (?:all|the|every))\b", re.I)
 _COMPARES = re.compile(r"\b(?:compare|both|than|versus|vs|or|difference|each)\b", re.I)
@@ -284,7 +287,7 @@ class Mind:
         asked = " " + " ".join(re.findall(r"[^\W_]+", self.request.lower())) + " "
         done = " ".join(brain.done_so_far).lower()
         named = [f'#{n} {quote(i["label"])}' for n, i in table.infos.items()
-                 if len(i["label"]) > 3 and f' {" ".join(re.findall(r"[^\W_]+", i["label"].lower()))} ' in asked
+                 if len(i["label"]) > 3 and " " + " ".join(re.findall(r"[^\W_]+", i["label"].lower())) + " " in asked
                  and i["label"].lower() not in done and not i.get("editable")]  # fmt: skip
         if named:
             out.append("Controls the user may mean: " + ", ".join(named[:4]))
@@ -545,7 +548,7 @@ class Gate(SafetyGate):
 
 @dataclass
 class Outcome:
-    status: str  # done | asked | declined | needs_you | stopped | max_turns | timeout | stuck | error
+    status: str  # done | asked | declined | needs_you | sign_in | stopped | max_turns | timeout | stuck | error
     text: str
     seconds: float
     turns: int = 0
@@ -554,6 +557,9 @@ class Outcome:
     recipe: str | None = None
     training: str | None = None
     steps: list[str] = field(default_factory=list)
+    account: str = ""  # the user's account that it is about
+    locked: str = ""  # where that account asks for a sign-in
+    place: str = ""  # the site that the user meant by name, if they did
 
 
 class Agent(Brain):
@@ -577,6 +583,11 @@ class Agent(Brain):
         self.trail: list[tuple[str, str]] = []  # (address, what mattered there)
         self.pair: list[str] = []  # things to compare whose pages have not been read yet
         self._met: dict[str, dict] = {}  # what the first page for each of them was
+        self.place = ""  # the site that has the user's own things which this task is about
+        self.guest = False  # it also works for somebody that the site does not know, such as a cart
+        self.locked_out = self.account = ""  # what to tell the user, and the name of that site
+        self.held = False  # it is about something that a site shows only to somebody it knows
+        self.locked = ""  # where that account asks for a sign-in
         self._wrong: set[str] = set()  # pages about another meaning of a name
         self._from: dict[str, str] = {}  # for each page, the one it was opened from
         self._backs: dict[tuple[str, str], int] = {}
@@ -585,6 +596,9 @@ class Agent(Brain):
         b, lines = self.executor, self.provider.lines
         if b.robot and not (lines and lines[0].startswith("open ")):  # it may always leave such a page
             self.killswitch.trigger(ROBOT)
+            return 0, True
+        if not lines and await self._stays_out():
+            self.killswitch.trigger(self.locked_out)
             return 0, True
         self._leave_trail()
         if self.provider.mismatch:
@@ -596,6 +610,29 @@ class Agent(Brain):
         self.news, self._drop, self._moved, self._ran = list(self.feedback), "", False, False
         self._read_at = b.url
         return await super()._turn(turn)
+
+    def _unknown(self) -> bool:
+        """Whether the site that this task is about does not know the user.
+
+        A page on any other address never counts: a link in an email may lead to a look-alike of the mail site's own
+        sign-in, and Homewing must not tell the user to sign in there."""
+        b = self.executor
+        if self.place:
+            return instant.at_door(self.place, b.url) and (b.sign_in_page or b.signed_out and not self.guest)
+        return self.held and b.sign_in_page
+
+    async def _stays_out(self) -> bool:
+        """Sites send a user whom they know past their sign-in page. Give them a moment for that."""
+        for _ in range(5):
+            if not self._unknown():
+                return False
+            self.locked = self.executor.url
+            await asyncio.sleep(0.5)
+            await self.executor.settle()
+            await self.executor.observe()
+        self.account = instant.MAIL.get(self.place) or instant.title(urlsplit(instant.address(self.place) if self.place else self.locked).hostname or "")
+        self.locked_out = f"You are not signed in to {self.account} in Homewing's browser yet."
+        return True
 
     def unread(self) -> str:
         return self.pair[0] if self.pair else ""
@@ -680,6 +717,9 @@ class Agent(Brain):
                 cmd, "That is copied from the page, but the user asked who. Answer with the person's name."):
             return True
         if (left := self.unread()) and self._object(cmd, f'You have not read about {left} yet. First: open "{left} Wikipedia"'):
+            return True
+        if _REFUSES.search(text) and self._object(
+                cmd, "You do have access: this is the user's own browser. Open the site that has it, such as: open \"netflix.com\". Say that it did not work only after you tried."):
             return True
         if cmd.verb == "done" and not self.steps and self._object(cmd, "You have not done anything yet. Do the task first."):
             return True
@@ -894,11 +934,11 @@ def describe(cmd, browser: Browser) -> str:
     return out
 
 
-async def run(request: str, browser: Browser, cfg: dict, model, *, confirm, show=lambda line: None, tell=None, history=(), killswitch=None, sure=True) -> Outcome:  # fmt: skip
+async def run(request: str, browser: Browser, cfg: dict, model, *, confirm, show=lambda line: None, tell=None, history=(), killswitch=None, sure=True, about="") -> Outcome:  # fmt: skip
     """Do one request. `confirm(question, why)` asks the user about a risky step and returns True or False.
 
     Without `sure`, it was overheard and only judged to be a request: then it may look things up, but asks before it
-    changes anything, and nothing is kept from it."""
+    changes anything, and nothing is kept from it. `about` is the site of the user's that was just opened elsewhere."""
     if not cfg["browser"]:
         raise PermissionError("Browser control is off. To turn it on: homewing allow browser")
     began = time.monotonic()
@@ -908,15 +948,24 @@ async def run(request: str, browser: Browser, cfg: dict, model, *, confirm, show
     browser.choose = chooser(request)
     start = browser.url
     await browser.observe()
-    mind, fresh = Mind(model, browser, request, list(history)), False
+    mind, fresh, mine = Mind(model, browser, request, list(history)), False, None
     if cfg["remember_tasks"] and (recipe := learn.recall(request, start)):
         mind.plan, mind.finish = recipe["steps"], not recipe["answers"]
     else:
-        mind.lines, mind.finish = instant.steps(request)
+        mine = instant.own(request, cfg["mail"])
+        if mine and not (not mine[1] and instant.named(start) == mine[0] and not browser.signed_out):  # it may be there already
+            mind.lines, mind.finish = [f'open "{instant.address(mine[0])}"'], mine[1]
+        else:
+            mind.lines, mind.finish = instant.steps(request)
+            if not mind.lines and (there := instant.holder(request)) and urlsplit(instant.address(there)).hostname not in start:
+                mind.lines = [f'open "{instant.address(there)}"']
         page = f"{browser.title}\n{browser.text}" if start.startswith("http") and not browser.robot else ""
         free = sure and not browser.robot and (not start.startswith("http") or start.startswith(instant.WEB_SEARCH))
         if not mind.lines and (where := instant.question(request, page, free, bool(history))):
             mind.lines, fresh = [f'open "{where}"'], True
+        if not mind.lines and about and instant.follows(request):
+            mine = about, False
+            mind.lines = [f'open "{instant.address(about)}"']
     known = len(mind.lines) + len(mind.plan)
 
     async def ask(cmd, verdict) -> bool:
@@ -943,12 +992,29 @@ async def run(request: str, browser: Browser, cfg: dict, model, *, confirm, show
     )  # fmt: skip
     mind.brain, brain.tell = brain, tell
     brain.pair = list(instant.pair(request) or ())
+    brain.place = (mine and mine[0]) or next((instant.named(x[6:-1]) for x in mind.lines if x.startswith("open ")), "") or (not mind.finish and instant.holder(request)) or ""
+    brain.held = not mine and not mind.finish and instant.held(request)
+    brain.guest = bool(re.search(r"\b(?:carts?|baskets?)\b", request, re.I))
     if fresh:
         brain._wrong.add(start)  # what happened to be open has nothing to do with it
     result = await brain.run(request)
-    status = "declined" if brain.declined else "needs_you" if browser.robot else result.status
+    out_there = not (brain.locked_out or brain.declined or kill.stopped) and browser.open and not browser.robot
+    if out_there and (brain.place and not mind.seconds or brain.held):  # nobody has looked yet at the last page
+        for _ in range(12):  # such sites first show an empty page, and only then decide where to send the user
+            await browser.settle(0.5)
+            await browser.observe()
+            if brain._unknown() or len(browser.text) > 150 and not browser.missing:
+                break
+        await brain._stays_out()
+    if brain.locked_out:
+        result.summary = brain.locked_out
+        if brain.place in instant.ACCOUNT:
+            brain.locked = instant.WAY_IN.get(brain.place) or instant.address(brain.place)
+    status = "declined" if brain.declined else "sign_in" if brain.locked_out else "needs_you" if browser.robot else result.status
     out = Outcome(status, result.summary or result.error or "", time.monotonic() - began, result.turns, len(mind.seconds),
-                  brain.unconfirmed, steps=brain.done_so_far)  # fmt: skip
+                  brain.unconfirmed, steps=brain.done_so_far, account=brain.account, locked=brain.locked if brain.locked_out else "", place=brain.place)  # fmt: skip
+    if status == "done" and mine and mine[1]:
+        out.text = f"Here is your {'email' if mine[0] in instant.MAIL else mine[0].removeprefix('google ')}."
     if status == "done" and sure:
         if cfg["remember_tasks"] and not mind.used_plan and all(s["do"] != "other" for s in brain.steps):
             out.recipe = learn.remember(request, start, brain.steps, answers=bool(brain.said))

@@ -324,9 +324,9 @@ def test_stop_ends_the_task_and_forgets_what_was_waiting(monkeypatch, stop):
 
 @pytest.mark.parametrize("stop", ["no stop cancel that", {"do": "stop"}])
 def test_stop_counts_while_it_is_still_thinking_about_who_was_meant(monkeypatch, stop):
-    slow = lambda t: time.sleep(0.5) or True  # noqa: E731
-    out = room(monkeypatch, "send the email to my boss", lambda o: time.sleep(0.1) or True, stop,
-               lambda o, end=[]: end.append(1) or len(end) > 75, "stop listening", model=Script('answer "Sent."'), meant=slow)  # fmt: skip
+    slow = lambda t: time.sleep(1.5) or True  # noqa: E731
+    out = room(monkeypatch, "send the email to my boss", lambda o, n=[]: n.append(1) or len(n) > 5, stop,
+               lambda o, end=[]: end.append(1) or len(end) > 150, "stop listening", model=Script('answer "Sent."'), meant=slow)  # fmt: skip
     assert not ons(out, "heard") and not ons(out, "answer")
 
 
@@ -697,7 +697,7 @@ def test_a_request_that_was_running_while_connecting_stays_private(monkeypatch):
 
         monkeypatch.setattr(agent, "run", run)
         one.session = cli.Session(one._cfg(), quiet=True)
-        one.session.model, one.session.browser = None, type("B", (), {"open": True})()
+        one.session.model, one.session.browser = None, type("B", (), {"open": True, "url": ""})()
         one.session.quit = asyncio.Event()
         t = asyncio.create_task(one.session.ask("my blood test"))
         await going.wait()
