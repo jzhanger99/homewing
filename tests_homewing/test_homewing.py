@@ -738,7 +738,7 @@ def test_a_made_up_refusal_is_sent_back_once(site):
 def test_a_locked_account_asks_for_a_sign_in(site, monkeypatch):
     monkeypatch.setitem(instant.SITES, "gmail", site + "/signin")
     out, _, _ = go("open my email", Script(), start=site + "/", allow=True)
-    assert out.status == "sign_in" and out.account == "Gmail" and out.locked.endswith("/signin") and "not signed in to Gmail" in out.text
+    assert out.status == "sign_in" and out.account == "Gmail" and out.locked.startswith("https://accounts.google.com/") and "not signed in to Gmail" in out.text
     out, _, _ = go("do I have any new emails?", Script('answer "No."'), allow=True)
     assert out.status == "sign_in"
     out, _, _ = go("what is in my cart", Script(f'open "{site}/signin"', 'answer "It is empty."'), start=site + "/", allow=True)
