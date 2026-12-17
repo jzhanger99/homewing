@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import wave
 from array import array
 
@@ -98,7 +99,10 @@ def test_its_own_voice_is_not_heard():
 
 
 def test_the_microphone_comes_back_after_a_gap_and_is_always_closed(monkeypatch):
-    import sounddevice as sd
+    sd = types.ModuleType("sounddevice")  # the real one needs audio software that test machines lack
+    sd.RawInputStream = sd._terminate = sd._initialize = None
+    sd.PortAudioError = OSError
+    monkeypatch.setitem(sys.modules, "sounddevice", sd)
 
     made = []
 
@@ -133,7 +137,10 @@ def test_the_microphone_comes_back_after_a_gap_and_is_always_closed(monkeypatch)
 
 
 def test_the_microphone_is_not_closed_while_it_is_still_starting(monkeypatch):
-    import sounddevice as sd
+    sd = types.ModuleType("sounddevice")  # the real one needs audio software that test machines lack
+    sd.RawInputStream = sd._terminate = sd._initialize = None
+    sd.PortAudioError = OSError
+    monkeypatch.setitem(sys.modules, "sounddevice", sd)
 
     did = []
 

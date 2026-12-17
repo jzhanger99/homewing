@@ -101,7 +101,7 @@ async def end_left_over(profile: Path) -> bool:
         if owner and owner[0] != os.getpid() and _runs(owner[0]):
             raise RuntimeError("Homewing is already open. Close the other one first.")
         (profile / LEFT).unlink()
-        what = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=5).stdout
+        what = subprocess.run(["/bin/ps", "-ww", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=5).stdout
         if f"--user-data-dir={profile}" not in what:  # the number belongs to another program by now
             return False
         os.kill(pid, 15)
