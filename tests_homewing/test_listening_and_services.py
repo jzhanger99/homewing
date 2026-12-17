@@ -337,7 +337,7 @@ def test_what_is_said_during_a_typed_request_is_done_after_it(monkeypatch):
             async for t in super().stream(messages, **kw):
                 yield t
 
-    out = room(monkeypatch, {"do": "ask", "text": "typed"}, "Homewing, who was Ada", lambda o: ons(o, "queued"), idle, "stop listening",
+    out = room(monkeypatch, {"do": "ask", "text": "typed"}, "Homewing, do the second thing", lambda o: ons(o, "queued"), idle, "stop listening",
                model=Slow('answer "One."', 'answer "Two."'))  # fmt: skip
     assert [m["text"] for m in ons(out, "answer")] == ["One.", "Two."] and len(ons(out, "idle")) == 1
 

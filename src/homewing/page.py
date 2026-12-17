@@ -20,6 +20,7 @@ from freefall.capture.ring import FrameRing
 from freefall.elements import ElementStore, ElementTable, parse_table
 from freefall.types import Frame
 
+from .instant import WEB_SEARCH
 from . import rules, settings
 from .instant import to_url
 from .page_scripts import ACTIVE, COLLECT, DESCRIBE, ITEMS, TEXT
@@ -264,6 +265,9 @@ class Browser:
                 last, still = sign, now
             loading = any(now - t < 2.5 for t in self._inflight.values())
             ready = sign is not None and " loading " not in sign
+            if sign and page.url.startswith(WEB_SEARCH) and now - start < 4:
+                there = int(sign.rsplit(" ", 1)[1]) > 1500  # the results come after the rest of the page, and maps and pictures after them
+                ready, loading = ready and there, loading and now - start < 1.2
             if ready and not loading and now - start >= least and now - still >= 0.3:
                 return
             await asyncio.sleep(0.08)

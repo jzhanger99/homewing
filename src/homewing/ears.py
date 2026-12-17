@@ -98,6 +98,15 @@ def judge(text: str, model: str, before: str = "") -> bool | None:
     return True if word.startswith("yes") else False if word.startswith("no") else None
 
 
+def wake(model: str, rules: str = "") -> None:
+    """Load the model on this computer and keep it for half an hour, instead of Ollama's five minutes."""
+    body = {"model": model, "stream": False, "think": False, "keep_alive": "30m", "options": {"num_predict": 1},
+            "messages": [{"role": "system", "content": rules}, {"role": "user", "content": "Page: (none)"}] if rules else []}  # fmt: skip
+    ask = urllib.request.Request("http://127.0.0.1:11434/api/chat", json.dumps(body).encode(), {"content-type": "application/json"})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(ask, timeout=60) as r:
+        r.read()
+
+
 async def microphone(rate: int = 16000):
     """Sound from the microphone, for hours. Empty sound marks a gap: headphones that went away, or the Mac that slept."""
     import sounddevice as sd

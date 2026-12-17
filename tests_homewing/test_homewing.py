@@ -625,3 +625,32 @@ def test_the_app_asks_for_its_own_browser_and_not_the_users_chrome(monkeypatch):
     assert app.CHANNEL == "chromium" and "browser" in a.state()["missing"]
     monkeypatch.setattr(app, "has_browser", lambda: True)
     assert "browser" not in a.state()["missing"]
+
+
+@pytest.mark.parametrize("request_, page, where", [
+    ("What's the weather in Denver?", "YouTube\nDenver Nuggets highlights", "duckduckgo.com/?q=What%27s+the+weather+in+Denver"),
+    ("Who wrote Dune?", "", "duckduckgo.com/?q=Who+wrote+Dune"),
+    ("How high is Mount Everest, according to Wikipedia?", "Shop", "wikipedia.org/w/index.php?search=Mount+Everest"),
+    ("Who directed The Third Man?", "the third largest man", "duckduckgo.com/?q=Who+directed+The+Third+Man"),
+    ("When was Marie Curie born?", "Marie Curie - Wikipedia", ""),  # the open page is about that
+    ("Which book is the cheapest?", "Travel books", ""),
+    ("What is the price of this book?", "", ""),
+    ("What about Boston?", "Weather", ""),
+    ("What's on YouTube?", "", ""),
+    ("What is the latest release of github.com/a/b?", "", ""),
+    ("Open YouTube and tell me what is on", "", ""),
+])  # fmt: skip
+def test_a_fresh_question_goes_straight_to_a_search(request_, page, where):
+    got = instant.question(request_, page)
+    assert where in got if where else got == ""
+
+
+def test_the_controls_that_fit_the_request_are_never_left_out():
+    lines = [f'#{n} link "Thing {n}"' for n in range(1, 200)] + ['#200 link "Opening hours"']
+    short = agent.fitting(lines, "open the hours page", 600)
+    assert '#200 link "Opening hours"' in short and short[0] == lines[0] and sum(map(len, short)) < 700
+
+
+def test_a_page_that_asks_for_proof_can_be_left(site):
+    out, title, _ = go(f"open {site}/item", Script(), start=site + "/robot")
+    assert out.status == "done" and title == "Blue mug"

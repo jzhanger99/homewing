@@ -83,6 +83,37 @@ def pair(request: str) -> tuple[str, str] | None:
     return (m[1].strip(), m[2].strip()) if m else None
 
 
+_ASKS = re.compile(r"^(?:(?:tell me|find out|check|do you know|i want to know|show me|get me)\s+)?(?:(?:what|who|when|where|which|how|is|are|does|did|was|were|will)(?:'s|\b)"
+                   r"|(?:the )?(?:weather|forecast|news|score)\b)(?! about\b)", re.I)  # fmt: skip
+# Words that point at the open page, at what was said before, or at the user.
+_POINTS = re.compile(r"\b(?:this|that|here|there|it|its|these|those|them|they|their|he|she|him|his|her|page|site|website|tab|my|mine|i|me|you|your|we|our|listed|above|below)\b", re.I)
+_TOPIC = re.compile(r"\b(?:weather|forecast|temperature|news|score|stock|exchange rate|population|capital of|president of|time is it in|time in)\b", re.I)
+_NAME = re.compile(r"\b[A-Z0-9][\w'’.-]*(?: (?:(?:of|the|de|la|van|von|and) )?[A-Z0-9][\w'’.-]*)*")
+
+
+def question(request: str, page: str = "") -> str:
+    """Where to look for the answer to a question that has nothing to do with the open page, else nothing.
+
+    Without this the model first has to read that page, which is slow, and it may even answer from it."""
+    text = request.strip(" .!?")
+    while text != (text := _POLITE.sub("", text).strip()):
+        pass
+    if not _ASKS.match(text) or len(_SPLIT.split(text)) > 1 or pair(request) or len(text.split()) > 25:
+        return ""
+    wiki = re.compile(r",?\s*\b(?:according to|on|in|from) wikipedia\b,?\s*", re.I)
+    about = " ".join(wiki.sub(" ", text).split())
+    rest = re.sub(r"^(?:tell me|show me|get me)\s+", "", about, flags=re.I)
+    if _POINTS.search(rest) and not re.search(r"\btime is it in\b", rest, re.I) or re.search(rf"{_ADDRESS}", rest) or re.search(rf"\b(?:{_SITE})\b", rest, re.I):
+        return ""
+    names = _NAME.findall(re.sub(r"^\S+\s*", "", rest))
+    marks = [re.sub(r"^the ", "", n, flags=re.I) for n in names] + _TOPIC.findall(rest)
+    if page.strip() and all(re.search(rf"\b{re.escape(m)}\b", page, re.I) for m in marks):  # also when nothing in it has a name: it may be about the page
+        return ""
+    if wiki.search(text):
+        return SEARCH["wikipedia"] + quote_plus(names[0]) if len(names) == 1 else ""
+    return WEB_SEARCH + quote_plus(rest)
+
+
 def steps(request: str) -> tuple[list[str], bool]:
     """Command lines to run at once, and whether they finish the request."""
     if two := pair(request):

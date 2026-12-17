@@ -77,3 +77,10 @@ def site():
 @pytest.fixture(autouse=True)
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOMEWING_HOME", str(tmp_path / "home"))
+
+
+@pytest.fixture(autouse=True)
+def _no_model_is_woken(monkeypatch):
+    from homewing import ears
+
+    monkeypatch.setattr(ears, "wake", lambda *_: None)

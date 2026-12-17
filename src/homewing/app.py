@@ -77,6 +77,7 @@ class App:
         self.quiet_at = 0.0  # when that voice stopped
         self.called_at = -99.0  # when only the name was said
         self.stopped_at = -99.0  # when Stop was last pressed
+        self.waking: asyncio.Task | None = None
         self.sound_at = -99.0  # when a page last made a sound
         self.questions = 0
         self.linking: asyncio.Task | None = None
@@ -264,6 +265,7 @@ class App:
             self.stt = make_stt(cfg["stt"], Config())
         await self.stt.warm()  # loading it blocks everything for a second, so not in the middle of a task
         self.judge = await self._pick_judge()
+        self._wake()
         said: asyncio.Queue = asyncio.Queue(maxsize=4)
         hear = asyncio.create_task(ears.hear(chunks, said, deaf=self._talking, level=self._level))
         watch = asyncio.create_task(self._watch())
@@ -295,6 +297,17 @@ class App:
             if vendor == "ollama" and name in have and not await asyncio.to_thread(agent._runs_elsewhere, "http://127.0.0.1:11434", name):
                 return name
         return None
+
+    async def _ready(self, read: bool = True) -> None:
+        """Have the model on this Mac in memory, with its instructions read, before it is needed. It stays for half an hour."""
+        vendor, _, name = settings.load()["model"].partition(":")
+        if vendor == "ollama":
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(ears.wake, name, agent.PROMPT if read else "")
+
+    def _wake(self, read: bool = True) -> None:
+        if self.waking is None or self.waking.done():
+            self.waking = asyncio.create_task(self._ready(read))
 
     async def _watch(self) -> None:
         """Keep track of when Homewing's browser last made a sound: what a page says must not count as the user's words."""
@@ -457,6 +470,7 @@ class App:
         out = await s.ask(text, sure)
         said = cli.report(out)
         self.send({"on": "answer", "text": said, "ok": out.status in ("done", "asked")})
+        self._wake(read=False)
         self.saying = ears.nameless(said)
         self.voice = cli.speak(self.saying, s.cfg)
 
@@ -500,6 +514,7 @@ class App:
                 return True
             if not self._away():
                 await self.start_ollama()
+                self._wake()
             self.send(self.state())
         elif do == "stop":
             self.stopped_at = time.monotonic()
@@ -534,7 +549,7 @@ class App:
         return True
 
     async def close(self) -> None:
-        for t in (self.ears, self.linking):
+        for t in (self.ears, self.linking, self.waking):
             if t:
                 t.cancel()
         if self.ears:
